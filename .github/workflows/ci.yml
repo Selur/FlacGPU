@@ -54,3 +54,25 @@ jobs:
       - run: brew install flac
       - run: cargo clippy --workspace --features flacgpu/metal -- -D warnings
       - run: cargo test --workspace --release --features flacgpu/metal
+
+  # Linux binaries for release tags; Ubuntu 22.04 keeps the glibc requirement low for older distributions.
+  linux-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: test
+    name: package ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 tools/package.py
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "FlacGPU $GITHUB_REF_NAME" --notes "" || true
+          gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
