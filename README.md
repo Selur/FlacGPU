@@ -51,7 +51,7 @@ Requires Rust 1.85 or later.
 cargo build --release
 cargo build --release --no-default-features   # CPU-only build (no OpenCL support)
 cargo test --workspace        # round-trip tests use the reference `flac` (FLACGPU_REF_FLAC or PATH), skipped without it
-python tools/package.py       # dist/flacgpu-<version>-<target>.zip (add --no-default-features for a CPU-only build)
+python tools/package.py       # dist/flacgpu-<version>-<os>-<arch>.zip, e.g. macos-arm64 (add --no-default-features for a CPU-only build)
 ```
 
 ## Layout
