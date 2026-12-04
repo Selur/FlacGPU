@@ -41,11 +41,15 @@ jobs:
       # No GPU on hosted runners: GPU tests skip, auto mode exercises the CPU fallback.
       - run: cargo test --workspace --release
 
-  # macOS runners are scarce: only for release tags and manual runs.
+  # macOS runners are scarce: only for release tags and manual runs; the same job packages the release zip.
   macos:
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     name: macos-latest
     runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -54,6 +58,38 @@ jobs:
       - run: brew install flac
       - run: cargo clippy --workspace --features flacgpu/metal -- -D warnings
       - run: cargo test --workspace --release --features flacgpu/metal
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python3 tools/package.py --features metal
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "FlacGPU $GITHUB_REF_NAME" --notes "" || true
+          gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
+
+  # Windows binary for release tags; the static CRT lets it run without the Visual C++ redistributable.
+  windows-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: test
+    name: package windows-latest
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python tools/package.py
+      - name: Attach to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "FlacGPU $GITHUB_REF_NAME" --notes "" || true
+          gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
 
   # Linux binaries for release tags; Ubuntu 22.04 keeps the glibc requirement low for older distributions.
   linux-release:
