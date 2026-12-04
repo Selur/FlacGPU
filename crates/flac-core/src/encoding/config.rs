@@ -1,0 +1,179 @@
+//! Encoder search configuration and compression level presets.
+
+use super::window::Window;
+use crate::format::{
+    MAX_BLOCK_SIZE, MAX_LPC_ORDER, MAX_PARTITION_ORDER, MIN_BLOCK_SIZE, SUBSET_MAX_BLOCK_SIZE,
+    SUBSET_MAX_BLOCK_SIZE_48K, SUBSET_MAX_LPC_ORDER_48K, SUBSET_MAX_PARTITION_ORDER, frame::sample_rate_code,
+};
+use crate::{Error, Result};
+
+/// How the stereo channel assignment is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StereoSearch {
+    /// Always left/right.
+    Independent,
+    /// Pick the mode from a fixed order-2 residual estimate, then encode two channels.
+    Estimate,
+    /// Encode left, right, mid and side exactly and pick the smallest pair.
+    Exhaustive,
+}
+
+/// Which LPC orders are fully evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderSearch {
+    /// Evaluate the `n` orders with the lowest Levinson-Durbin bit estimate.
+    Estimate(u8),
+    /// Evaluate every order from 1 to the maximum.
+    Exhaustive,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncoderConfig {
+    pub level: u8,
+    pub block_size: usize,
+    /// Fixed predictor orders tried; empty when `min > max`.
+    pub min_fixed_order: u32,
+    pub max_fixed_order: u32,
+    /// 0 disables LPC.
+    pub max_lpc_order: usize,
+    pub order_search: OrderSearch,
+    pub windows: Vec<Window>,
+    /// Additional lower coefficient precisions tried after the default one.
+    pub precision_search: u32,
+    pub stereo: StereoSearch,
+    pub min_partition_order: u32,
+    pub max_partition_order: u32,
+    /// Exact Rice cost for every partition order instead of only for the estimated best one.
+    pub exact_partition_search: bool,
+}
+
+/// Default block size in samples.
+pub const DEFAULT_BLOCK_SIZE: usize = 4096;
+/// Highest compression level.
+pub const MAX_LEVEL: u8 = 11;
+/// Default compression level.
+pub const DEFAULT_LEVEL: u8 = 8;
+
+impl EncoderConfig {
+    /// Preset for compression level 0..=11.
+    pub fn level(level: u8) -> Option<Self> {
+        use OrderSearch::*;
+        use Window::*;
+        if level > MAX_LEVEL {
+            return None;
+        }
+        let tukey = Tukey(0.5);
+        let (fixed, max_lpc, order_search, windows, precision_search, stereo, exact) = match level {
+            0 => ((3, 2), 7, Estimate(1), vec![tukey], 0, StereoSearch::Estimate, false),
+            1 => ((2, 2), 7, Estimate(1), vec![tukey], 0, StereoSearch::Estimate, false),
+            2 => ((2, 2), 8, Estimate(1), vec![tukey], 0, StereoSearch::Exhaustive, false),
+            3 => ((2, 2), 8, Estimate(2), vec![tukey], 0, StereoSearch::Exhaustive, false),
+            4 => ((2, 2), 8, Estimate(2), vec![tukey, PartialTukey(2)], 0, StereoSearch::Exhaustive, false),
+            5 => ((2, 2), 8, Estimate(3), vec![tukey, PartialTukey(2)], 0, StereoSearch::Exhaustive, false),
+            6 => (
+                (2, 2),
+                12,
+                Estimate(3),
+                vec![tukey, PartialTukey(2), PunchoutTukey(3)],
+                0,
+                StereoSearch::Exhaustive,
+                false,
+            ),
+            7 => (
+                (2, 2),
+                12,
+                Estimate(4),
+                vec![tukey, PartialTukey(2), PunchoutTukey(3)],
+                1,
+                StereoSearch::Exhaustive,
+                false,
+            ),
+            8 => (
+                (0, 4),
+                12,
+                Estimate(6),
+                vec![tukey, PartialTukey(2), PunchoutTukey(3)],
+                1,
+                StereoSearch::Exhaustive,
+                true,
+            ),
+            9 => (
+                (0, 4),
+                32,
+                Estimate(8),
+                vec![tukey, PartialTukey(2), PunchoutTukey(3)],
+                2,
+                StereoSearch::Exhaustive,
+                true,
+            ),
+            10 => (
+                (0, 4),
+                32,
+                Exhaustive,
+                vec![tukey, PartialTukey(2), PunchoutTukey(3), Welch],
+                2,
+                StereoSearch::Exhaustive,
+                true,
+            ),
+            _ => (
+                (0, 4),
+                32,
+                Exhaustive,
+                vec![tukey, PartialTukey(2), PartialTukey(3), PunchoutTukey(3), Welch, Hann],
+                3,
+                StereoSearch::Exhaustive,
+                true,
+            ),
+        };
+        Some(Self {
+            level,
+            block_size: DEFAULT_BLOCK_SIZE,
+            min_fixed_order: fixed.0,
+            max_fixed_order: fixed.1,
+            max_lpc_order: max_lpc,
+            order_search,
+            windows,
+            precision_search,
+            stereo,
+            min_partition_order: 0,
+            max_partition_order: SUBSET_MAX_PARTITION_ORDER,
+            exact_partition_search: exact,
+        })
+    }
+
+    /// Checks format limits and, unless `lax`, the streamable subset.
+    pub fn validate(&self, sample_rate: u32, lax: bool) -> Result<()> {
+        if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&self.block_size) {
+            return Err(Error::Unsupported(format!(
+                "block size {} outside {MIN_BLOCK_SIZE}..={MAX_BLOCK_SIZE}",
+                self.block_size
+            )));
+        }
+        if self.max_lpc_order > MAX_LPC_ORDER {
+            return Err(Error::Unsupported(format!("LPC order {} above {MAX_LPC_ORDER}", self.max_lpc_order)));
+        }
+        if self.max_fixed_order > 4 {
+            return Err(Error::Unsupported(format!("fixed order {} above 4", self.max_fixed_order)));
+        }
+        if self.max_partition_order > MAX_PARTITION_ORDER || self.min_partition_order > self.max_partition_order {
+            return Err(Error::Unsupported("invalid partition order range".into()));
+        }
+        if lax {
+            return Ok(());
+        }
+        let low_rate = sample_rate <= 48000;
+        if self.block_size > SUBSET_MAX_BLOCK_SIZE || (low_rate && self.block_size > SUBSET_MAX_BLOCK_SIZE_48K) {
+            return Err(Error::NotSubset(format!("block size {} at {sample_rate} Hz", self.block_size)));
+        }
+        if low_rate && self.max_lpc_order > SUBSET_MAX_LPC_ORDER_48K {
+            return Err(Error::NotSubset(format!("LPC order {} at {sample_rate} Hz", self.max_lpc_order)));
+        }
+        if self.max_partition_order > SUBSET_MAX_PARTITION_ORDER {
+            return Err(Error::NotSubset(format!("partition order {}", self.max_partition_order)));
+        }
+        if sample_rate_code(sample_rate).0 == 0 {
+            return Err(Error::NotSubset(format!("sample rate {sample_rate} Hz cannot be coded in frame headers")));
+        }
+        Ok(())
+    }
+}

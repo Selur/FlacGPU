@@ -1,0 +1,188 @@
+# Stand der Umsetzung
+
+Phase 0 (Audit), Phase 1 (nativer CPU-Encoder), Phase 2 (CPU-Optimierung: SIMD-Kernel, Kandidaten-Pruning, Pipeline) Phase 3 (OpenCL-Backend), Phase 4 (Metal-Backend, am 2026-12-04 auf einem M4 Pro abgenommen) Phase 5 (adaptiver Scheduler, GPU-Kernel-Optimierung, Bewertungen) und Phase 6 (Härtung) sind umgesetzt; jede Phase ist ein eigener Commit. Phasen siehe [01-technical-plan.md](01-technical-plan.md).
+
+## Encoder-Kern (flac-core)
+
+- Feste Blockgröße; Standard ≈ 100 ms (größte Zweierpotenz ≤ Abtastrate/10, 256…16384; 4096 bei 44,1/48 kHz) wie FLACCL.
+- Subframes: Constant, Verbatim, Fixed 0–4, LPC bis Ordnung 32; Wasted Bits; Escape-Partitionen; Rice-Methode 0/1 je nach größtem Parameter.
+- **Exakte Endauswahl**: jeder Kandidat (Fixed-Ordnung, LPC-Fenster × Ordnung × Präzision) wird vollständig residual- und Rice-kodiert; der kleinste nach exakter Bitzahl gewinnt (Gleichstand: der zuerst geprüfte). FLACCL wählt Ordnung, Stereo-Modus und Subframe-Typ dagegen nach Float-Schätzung ([02](02-flaccl-audit.md) Abschnitt 5.8).
+- Rice: Partitionsordnung nach Schätzung `n(k+1) + (Σu >> k)`; für die gewählte Ordnung exakte Kosten für k−1…k+1 je Partition plus Escape. Ab Stufe 8 (`exact_partition_search`) exakte Kosten für alle Ordnungen.
+- **Pruning ohne Qualitätsverlust**: je Partition gilt `Σ⌊u/2^k⌋ ≥ (S − n(2^k−1))/2^k`; die daraus folgende, in k konvexe Untergrenze (Minimum bei k ≈ log2((S+n)/n) − 0,53, geprüft für j−1…j+1) plus exakte Escape-Kosten ergibt eine beweisbare Untergrenze je Partitionsordnung (`rice::partition_lower_bound`). Ein Kandidat, dessen Untergrenze die aktuelle Bestgröße erreicht, wird ohne exakte Rice-Kodierung verworfen; im Modus `exact_partition_search` werden Ordnungen übersprungen, die beweisbar schlechter sind. Entscheidungen und Bytes bleiben identisch (geprüft mit `tools/diffcheck.py`).
+- Stereo: Stufen 0–1 schätzen den Modus (Summe der Fixed-2-Residuen), ab Stufe 2 werden L, R, M, S exakt kodiert und das kleinste Paar gewählt.
+- LPC: Fenster → Autokorrelation (f64) → Levinson-Durbin → Ordnungsauswahl (Schätzung oder erschöpfend) → Quantisierung mit Fehlerrückführung wie libFLAC; Präzision nach Blockgröße (7…13), bei ≤ 17 Bit Samplebreite auf `32 − bps − log2(order)` begrenzt; Residuen in i64, Kandidat verworfen, wenn ein Residuum nicht in i32 passt.
+- Fenster: Tukey(p), PartialTukey(n), PunchoutTukey(n) (Überlappung 0,5, Taper 0,5), Hann, Welch, Bartlett, Flattop.
+
+### Stufen (eigene Presets; Ordnungen wie FLACCL)
+
+| Stufe | Fixed | max. LPC | Ordnungssuche | Fenster | Präzisionsschritte | Stereo | exakte Partitionssuche |
+|---|---|---:|---|---|---:|---|---|
+| 0 | — | 7 | beste 1 | tukey | 0 | Schätzung | nein |
+| 1 | 2 | 7 | 1 | tukey | 0 | Schätzung | nein |
+| 2 | 2 | 8 | 1 | tukey | 0 | exakt | nein |
+| 3 | 2 | 8 | 2 | tukey | 0 | exakt | nein |
+| 4 | 2 | 8 | 2 | tukey, partial(2) | 0 | exakt | nein |
+| 5 | 2 | 8 | 3 | tukey, partial(2) | 0 | exakt | nein |
+| 6 | 2 | 12 | 3 | + punchout(3) | 0 | exakt | nein |
+| 7 | 2 | 12 | 4 | wie 6 | 1 | exakt | nein |
+| 8 | 0–4 | 12 | 6 | wie 6 | 1 | exakt | ja |
+| 9 | 0–4 | 32 | 8 | wie 6 | 2 | exakt | ja |
+| 10 | 0–4 | 32 | alle | + welch | 2 | exakt | ja |
+| 11 | 0–4 | 32 | alle | tukey, partial(2), partial(3), punchout(3), welch, hann | 3 | exakt | ja |
+
+Stufen 9–11 brauchen bei ≤ 48 kHz `--lax` (LPC-Ordnung > 12).
+
+## Stream und Ein-/Ausgabe
+
+- Metadaten: STREAMINFO, SEEKTABLE (alle 10 s, nur bei Dateiausgabe mit bekannter Länge), VORBIS_COMMENT (Vendor `FlacGPU x.y.z`, ggf. `WAVEFORMATEXTENSIBLE_CHANNEL_MASK`), PADDING (Standard 4096).
+- Dateiausgabe über Temp-Datei im Zielordner und Umbenennen; danach werden STREAMINFO (min./max. Rahmengröße, Samples, MD5) und Seekpunkte zurückgeschrieben. stdout: kein Seektable, MD5 und Rahmengrößen bleiben 0 (= unbekannt).
+- Eingabe: WAV/RF64, PCM und WAVE_FORMAT_EXTENSIBLE (Integer), 4…24 signifikante Bits in 1…4-Byte-Containern, 1…8 Kanäle, stdin, Raw-PCM (`--raw --raw-rate --raw-channels --raw-bits`). 32-Bit-PCM wird abgelehnt (Side-Kanal bräuchte 33 Bit). FLAC-Eingabe wird abgelehnt.
+- Pipeline: Batches von Threads × 8 Rahmen. Ein Lese-Thread liest, hasht (MD5) und entschachtelt den nächsten Batch, während der rayon-Pool den aktuellen kodiert (3 Batches im Umlauf, Puffer werden zurückgegeben). Jeder Pool-Thread behält seinen `FrameEncoder` (Fenster, Scratch) für den ganzen Lauf. Ausgabe in Reihenfolge auf dem Hauptthread.
+
+## GPU-Backend OpenCL (flac-gpu, Phase 3)
+
+- **Aufteilung, die das Ergebnis geräteunabhängig hält**: Fenster, Autokorrelation, Levinson-Durbin und Quantisierung (Float) bleiben auf der CPU und erzeugen die Kandidatenliste (`FrameEncoder::analyze` → `FramePlan`). Die GPU rechnet je Kandidat nur ganzzahlig: Residuum, Überlaufprüfung und die komplette Rice-Suche (Schätz- und `exact_all`-Modus, Escape, Methode 0/1) — eine Portierung von `RiceScratch::choose` ohne Pruning (`kernels/opencl/evaluate.cl`). Die CPU wählt den ersten Kandidaten minimaler Größe (gleich der sequentiellen Regel „strikt kleiner“) und kodiert nur ihn (`FrameEncoder::finish`, prüft per `assert_eq!`, dass CPU- und GPU-Größe übereinstimmen). Fixed-Prädiktoren laufen als ganzzahlige LPC-Koeffizienten mit Shift 0.
+- Die FLACCL-Kernel aus `flac.cl` wurden nicht übernommen: Sie schätzen in Float (Ordnung, Stereo, Subframe-Typ), wären also geräteabhängig und nicht exakt; zwei ihrer Fehler ([02](02-flaccl-audit.md) Abschnitt 8.2) betreffen genau diese Pfade.
+- Kernel: eine Work-Group (256 bzw. 128 Work-Items) je Kandidat. Residuum in 32 Bit, wenn `(Σ|c|+1)·peak < 2³¹` (Host setzt `narrow` in `EvalJob::new`), sonst 64 Bit mit Überlaufprüfung; gefaltetes Residuum im globalen Scratch; Partitionsstatistik als Pyramide im Local Memory (~21 KB); `estimate_param` ohne 64-Bit-Division (`k0 = max k mit n·2^k ≤ S`); exakte Summen je feinster Partition mit dem `k` der Elternpartition, dann Reduktion.
+- Host (`opencl.rs`): OpenCL wird zur Laufzeit geladen (`opencl3` mit `dynamic`, Apache-2.0, über „or later“ mit LGPL-3 verträglich). Persistente, wachsende Puffer; ein Batch = ein Upload + Launches in Blöcken (Scratch ≤ 256 MB) + ein blockierendes Lesen. Ohne `--gpu-device` wird die GPU mit den meisten Compute Units gewählt.
+- Pipeline (`flac-runtime`): GPU-Thread wertet Batch k aus, während der rayon-Pool Batch k+1 analysiert und k−1 fertigstellt (zwei `GpuWork`-Sätze im Umlauf). `FLACGPU_TIMING=1` gibt die Phasenzeiten aus.
+- `--backend auto` (Standard) ist seit Phase 5 adaptiv, siehe unten. Explizites `--backend opencl` meldet Fehler, statt auf die CPU auszuweichen.
+- Bauen: Feature `opencl` (Standard in `flacgpu`/`flac-runtime`); `cargo build --no-default-features` ergibt ein reines CPU-Binary.
+- Geprüft: `crates/flac-gpu/tests/opencl_exact.rs` (GPU-Größen = CPU-Referenz für 8…31 Bit, n 17…16384, Ordnung 0…32, Überlauf, beide Suchmodi, eingeschränkte Ordnungsbereiche), `roundtrip_opencl` (alle synthetischen Fälle, Stufen 5/8/11, `flac -t -w`), `diffcheck.py --new-args "--backend opencl"` gegen das Phase-1-Binary: alle 30 Kombinationen (6 Dateien × Stufen 0/3/5/8/11) byteidentisch; ebenso auf der AMD-iGPU (gfx1036, `--gpu-device 1`).
+- Beim Test gefunden und in CPU und GPU behoben: `max_usable_order` konnte bei Mindestpartitionsordnung > 0 eine Ordnung liefern, die die Blockgröße nicht teilt (die Presets nutzen immer 0, die Ausgabe war nie betroffen).
+
+### Messwerte OpenCL (RTX 4080, Ryzen 9 7950X; Wandzeit, bestes von 2)
+
+| Datei | Stufe | CPU | OpenCL |
+|---|---:|---:|---:|
+| movie-stereo16 (300 s) | 5 | 0,16 s | 0,31 s |
+| movie-stereo16 | 8 | 0,93 s | 0,48 s |
+| movie-stereo16 | 11 | 12,5 s | 5,2 s |
+| dtsma 7.1/24/96 (21 s) | 8 | 0,30 s | 0,46 s |
+| dtsma 7.1/24/96 | 11 | 3,05 s | 1,99 s |
+| test2.0 (17 s) | 11 | 0,73 s | 0,60 s |
+
+Gegenüber Phase 1: Stufe 11 bis 16,5× (movie 87 → 5,3 s), Stufe 8 bis 7,7× (movie 4,1 → 0,53 s). GPU-Zeit Stufe 8 movie: 0,24 s für 1,08 Mio. Kandidaten (14 Batches). AMD-iGPU: korrekt, aber 13 s (1 CU) — `auto` meidet sie.
+
+## Phase 6: Härtung
+
+- **Decoder** (`flac-core/src/decode.rs`): dekodiert beliebige FLAC-Rahmen (feste/variable Blockung, alle Subframe-Typen, Methoden 0/1, Escape, Wasted Bits, Stereo), prüft CRC-8/16, Wertebereich, Kopfangaben; rechnet wrappend, damit kaputte Eingaben als Fehler enden.
+- **`-V/--verify`**: jeder Rahmen wird nach dem Kodieren im Worker dekodiert und mit der Eingabe verglichen (CPU- und GPU-Pfad; im GPU-Pfad behält der Batch dafür seine Eingabe). Kosten bei Stufe 8 ~2 %.
+- **Zufallstests** (Fuzz-Ersatz ohne nightly): `decode_tests::random_frames_decode_to_input` (400 Rahmen: alle Stufen, 4…24 Bit, 1–8 Kanäle, n 1…5000, Wasted Bits, 37 Hz…700 kHz), `corrupted_frames_are_rejected_without_panic` (2000 Bitkipper/Kürzungen), `flac-io/tests/robustness.rs` (60 000 mutierte/zufällige WAV-Köpfe, RIFF/extensible/RF64). Gefunden und behoben: Überlauf-Panik im Decoder bei kaputten Daten; `fmt`/`ds64`-Chunks ohne Größengrenze (jetzt ≤ 64 KB).
+- **CI** (`.github/workflows/ci.yml`, kein Remote vorhanden, also noch nicht gelaufen): Windows/Linux × x86-64/ARM64 bei Push/PR (fmt, clippy `-D warnings` mit und ohne GPU-Features, Tests in Release; Referenz-`flac` per apt/choco, Rundläufe sonst übersprungen); macOS arm64/x86-64 nur bei Tags und manuell (knappe Runner); `concurrency` bricht überholte Läufe ab. Gehostete Runner haben keine GPU: dort wird der CPU-Rückfall von `auto` geprüft.
+- **Lizenzen**: `tools/third_party.py` erzeugt `THIRD_PARTY_LICENSES.md` (51 Crates, alle MIT/Apache-2.0/Zlib o. ä., verträglich) und bricht bei unbekannten Lizenzen ab.
+- **Pakete**: `tools/package.py [--no-default-features] [--features metal]` → `dist/flacgpu-<version>-<target>[-cpu].zip` mit Exe, README, LICENSE, Drittlizenzen.
+- **Leistungsgrenzen**: `tools/perfcheck.py --record` speichert Zeiten fester Fälle (movie L5/L8 cpu, L8/L11 auto, truehd L8, dtsma L11) maschinenbezogen in `FLACGPU_PERF_BASELINE` (Standard `target/perf-baseline.json`); ohne `--record` Fehler bei > 15 % langsamer.
+- **Rechner ohne GPU-Runtime**: OpenCL wird dynamisch geladen; fehlt es, liefert `--list-devices` keine Geräte und `auto` bleibt auf der CPU. Reines CPU-Paket per `--no-default-features`. Auf diesem Rechner nicht simulierbar (OpenCL.dll liegt im System); die CI-Läufe decken es ab.
+
+## Phase 5: adaptiver Scheduler und GPU-Kernel
+
+**Adaptiver Scheduler (`--backend auto`, Standard).** Auf Apple-Systemen mit `--features metal` startet er Metal, sonst eine OpenCL-GPU mit ≥ 16 Compute Units. CPU- und GPU-Pfad liefern bitgleiche Rahmen, daher wird je Batch der schnellere Pfad gewählt (`scheduler.rs`, `Policy`):
+- Der erste Batch ist klein (1 Rahmen je Thread) und läuft auf der CPU: liefert früh eine CPU-Rate.
+- OpenCL wird erst gestartet, wenn die projizierte Rest-CPU-Zeit (`Rahmen × gemessene Zeit/Rahmen`) ≥ 0,5 s ist (`AUTO_GPU_MIN_SECONDS`) oder die Länge unbekannt ist — sonst kostet der Treiberstart (~0,2 s, kann auch das Prozessende verzögern) mehr, als er bringt. Nur GPUs mit ≥ 16 Compute Units (`AUTO_GPU_MIN_COMPUTE_UNITS`); die beste GPU wird genommen.
+- Während des Starts laufen kurze Batches auf der CPU; würde der nächste Batch auf der CPU ≥ 0,5 s dauern, wartet der Scheduler auf die GPU.
+- Danach zwei GPU-Batches als Messung, dann laufend der Pfad mit der kleineren Zeit/Rahmen (abklingende Mittelwerte, Faktor 0,7); alle 16 Batches eine Gegenprobe des anderen Pfads. Vor einem CPU-Batch werden offene GPU-Batches abgeschlossen (Reihenfolge), ihre Zeit zählt zur GPU.
+- `FLACGPU_TIMING=1` zeigt die Entscheidungen; die Zusammenfassung nennt die Rahmen je Pfad.
+
+| Datei / Stufe | CPU | GPU fest | auto |
+|---|---:|---:|---:|
+| movie L5 | 0,15 s | 0,30 s | 0,16 s |
+| movie L8 | 0,92 s | 0,47 s | 0,57 s |
+| dtsma L8 | 0,28 s | 0,43 s | 0,28 s |
+| dtsma L11 | 3,01 s | 1,73 s | 1,96 s |
+| truehd L11 | 4,35 s | 2,47 s | 2,61 s |
+| test2.0 L11 | 0,73 s | 0,51 s | 0,60 s |
+
+(GPU-Spalte vor der Kernel-Optimierung unten gemessen.)
+
+**GPU-Kernel.** Durchsatztest `cargo test -p flac-gpu --release --features opencl -- --ignored --nocapture throughput` (n 4096, Ordnung 1–32): Schätzmodus 115 → 118 ns, exakte Partitionssuche **264 → 169 ns** je Kandidat auf der RTX 4080.
+- Ursache war Speicherverkehr: jede Partitionsordnung las das gefaltete Residuum (16 KB) erneut aus L2 (10 Durchläufe je Kandidat, ~640 GB/s). Jetzt liest jedes Work-Item seine feinste Partition einmal und summiert die exakten Werte für die `k` aller Ordnungen gleichzeitig in Registern (`#if WG >= MAX_PARTS`; sonst je Ordnung aus dem Speicher). Hinweise aller Knoten vorab (`all_hints`).
+- Summen per Baum-Reduktion statt seriell in Work-Item 0 (brachte allein nichts messbar, ist aber sauberer).
+- Verworfen: Pruning der Ordnungen über Unter-/Obergrenzen auf der GPU — zusätzliches Local Memory und Reduktionen machten es langsamer (264 → 327 ns).
+- Ergebnis Ende-zu-Ende (movie, `--backend opencl`): Stufe 11 5,2 → 3,5 s, Stufe 8 0,48 → 0,45 s. Gegen Phase 1: Stufe 11 bis 24×, Stufe 8 bis 7,8×; `auto` Stufe 11 bis 22×.
+- Prüfung: `gpu_exact` prüft jetzt **jedes Gerät** (auch die AMD-iGPU) und zusätzlich große Einreichungen (6000 Kandidaten, `large_batches_match_cpu_reference`).
+
+**Bewertungen (umgesetzt wird nur, was misst):**
+- *CUDA*: nicht umgesetzt. Auf NVIDIA läuft derselbe Kernel per OpenCL; der Engpass ist Speicher/Latenz, nicht die API. CUDA brächte Toolkit/NVRTC-Abhängigkeit ohne erwartbaren Gewinn.
+- *Vulkan Compute*: nicht umgesetzt. OpenCL deckt Windows/Linux (NVIDIA, AMD, Intel) ab, Metal macOS; 64-Bit-Integer- und Shared-Memory-Unterstützung wären in Vulkan je Gerät zu prüfen.
+- *Multi-GPU*: nicht umgesetzt. Hier gibt es nur eine brauchbare GPU (die iGPU ist 30× langsamer als die CPU); der Scheduler teilt bereits zwischen CPU und GPU auf.
+- *Stereo-Auswahl*: bleibt exakt (alle vier Signale). Ein Schätzen wäre schneller, kostet aber Kompression (Stufe-8-Variante „Stereo geschätzt“: +0,05 %).
+- *Batchgröße*: 1 Rahmen/Thread im ersten Batch, danach 8 Rahmen/Thread (256 bei 32 Threads); bei Stufe 11 ist die GPU ausgelastet, größere Batches bringen dort nichts.
+- *Adaptive Blockgröße* (variable Blockgröße im Strom): lohnend, nicht umgesetzt. Feste Blockgrößen bei Stufe 8 zeigen pro Datei verschiedene Optima: truehd 2048 = 18 700 616 B vs. 4096 = 18 768 436 B (−0,36 %), movie/test2.0/testMono am besten bei 4096. Abschnittsweise Wahl dürfte mehr bringen. Braucht: Blocking-Strategie-Bit, Samplenummer statt Rahmennummer im Kopf, variable STREAMINFO-Grenzen, Seektable; GPU-Pfad bleibt unverändert (rahmenweise).
+
+## GPU-Backend Metal (flac-gpu, Phase 4)
+
+- **Ein Algorithmus für alle GPUs**: `kernels/common/evaluate_body.h` enthält die komplette Auswertung; `kernels/opencl/evaluate.cl` und `kernels/metal/evaluate.metal` liefern nur Präludium (Adressraum-/Barrier-Makros `FN`, `GLOBAL`, `GLOBAL_RO`, `LOCAL`, `PRIVATE`, `BARRIER_LOCAL`, `BARRIER_ALL`) und Einstiegspunkt; der Host setzt `#define WG`, Präludium, Rumpf (`#include_body`) und Einstieg zusammen. Die OpenCL-Prüfungen sichern damit auch den Metal-Rumpf.
+- Host (`metal.rs`, `objc2-metal` 0.3, nur `target_vendor = "apple"`): Systemgerät (`MTLCreateSystemDefaultDevice`), MSL-Übersetzung zur Laufzeit (`newLibraryWithSource`), Threadgroup 256, Puffer mit `StorageModeShared` (Unified Memory: Hochladen = Kopie in den Puffer, Ergebnisse direkt lesen), ein Command Buffer je Batch mit einem Encoder je Block (Scratch ≤ 256 MB), Parameter per `setBytes`.
+- `flac_gpu::Evaluator` (Trait) und `flac_gpu::open(kind, index)` kapseln beide Backends; die Laufzeit kennt nur noch `Engine::Gpu(Box<dyn Evaluator>)`. Cargo-Features: `opencl`, `metal`, intern `gpu`.
+- **Abnahme (2026-12-04, Apple M4 Pro, 14 Kerne, macOS 27.2)**: MSL übersetzt beim ersten Lauf; `gpu_exact` 0 Abweichungen (130 gemischte, 6000 große Kandidaten, 16 Runden); Metal-Ausgabe byteidentisch zur CPU in allen 18 Kombinationen (6 Dateien × Stufen 5/8/11) und — nach der deterministischen Mathematik unten — auch zu Windows (36/36). Die NEON-Kernel bestehen dort erstmals die Differenztests auf echter ARM-Hardware.
+- Tempo M4 Pro (Metal / CPU, Wandzeit): Stufe 8 movie 1,36 / 1,33 s, truehd 0,64 / 0,52 s, dtsma 0,33 / 0,38 s; Stufe 11 movie 22,3 / 18,5 s, truehd 9,1 / 6,6 s, dtsma 4,2 / 6,4 s. Die 14 NEON-Kerne sind meist schneller als die 20-Kern-GPU; Metal gewinnt bei 8 Kanälen/96 kHz. `auto` nutzt Metal deshalb nur per Messung (siehe Scheduler).
+- Apples OpenCL 1.2 (deprecated) läuft ebenfalls: die Warteschlange fällt auf die 1.2-Funktion zurück, wenn `clCreateCommandQueueWithProperties` fehlt.
+- Mac-Werkzeuge: Rust 1.100.1; Quellen per tar aus dem Windows-Arbeitsbaum (Orte in `local/README.md`). Referenzdecoder ist ein statisches `flac` 1.5.0 (arm64), übergeben per `FLACGPU_REF_FLAC`; ohne die Variable nimmt `tools/mac-validate.sh` `flac` aus dem PATH. Damit laufen auf dem Mac alle Rundläufe (inkl. `roundtrip_gpu` für Metal und Apples OpenCL), und 36/36 Metal- und CPU-Kodierungen der sechs Testdateien bestehen `flac -t -w`.
+
+## Plattformunabhängige Ergebnisse (2026-12-04)
+
+- **Befund**: Windows und macOS lieferten für die 8-Kanal/96-kHz-Datei andere Bytes (beide gültig). Ursache: `cos` (Fenster), `log2` (Ordnungsschätzung, Quantisierung) und `powf` der Plattform-Mathebibliotheken unterscheiden sich in den letzten Bits (Fingerabdruck-Beispiel `cargo run --release -p flac-core --example fingerprint` auf beiden Systemen verglichen); kleine Fensterunterschiede kippten gelegentlich eine Entscheidung.
+- **Lösung**: `flac-core/src/encoding/dmath.rs` — eigenes `cos` (Cody-Waite-Reduktion mit dreiteiligem π/2, fdlibm-Polynome) und `log2` (Exponent/Mantisse aus den Bits, atanh-Reihe), `floor_log2` exakt aus dem Exponenten. Nur IEEE-Grundrechenarten, die überall korrekt gerundet sind; Rust fusioniert und reassoziiert nicht. Konstanten als Bitmuster. Genauigkeit ≤ 4·10⁻¹⁶; `golden_bits` prüft Bitmuster und schlägt auf jeder abweichenden Plattform fehl.
+- **Ergebnis**: Mac (CPU, Metal) und Windows (CPU, NVIDIA, AMD, auto) byteidentisch. Auswirkung auf die Größe: nur dtsma ändert sich um wenige Bytes, gesamt +0,0004 %. Neues Basis-Binary für `diffcheck.py` ist dieser Stand.
+
+## AMD-OpenCL: Warteschlange je Batch neu (2026-12-04)
+
+- **Befund** (durch 30-fache Wiederholung der GPU-Tests): Die AMD-iGPU (gfx1036, AMD-APP 3652.0) lieferte ab dem zweiten `evaluate`-Aufruf derselben Warteschlange zeitweise falsche Größen (meist zu groß, einmal Müll), in beiden Suchmodi, schon seit Phase 3. NVIDIA und Apple: 0 Fehler.
+- **Eingegrenzt**: keine Abhilfe durch volle Barrieren, `volatile`-Scratch, Work-Group 64/128, neues Kernel-Objekt, neues Programm, neue Puffer, blockierende Uploads, `clFinish`, Pausen; Abhilfe durch neuen Kontext oder neue **Warteschlange**. Keine Lesevorgänge auf nicht geschriebenen lokalen Speicher gefunden; Ursache vermutlich im Treiber.
+- **Lösung**: `opencl.rs` erzeugt je `evaluate` eine neue In-Order-Warteschlange (Kosten vernachlässigbar, NVIDIA-Tempo unverändert). 15 volle Testläufe mit je 16 Runden: 0 Fehler. `large_batches_match_cpu_reference` wertet jetzt jede Geräteprüfung 16-mal aus, damit sporadische Fehler in einem Lauf auffallen.
+
+## CPU-Kernel (flac-cpu)
+
+- `DspKernels` (flac-core) kapselt die heißen Schleifen: `autocorrelation`, `fixed_residual`, `lpc_residual`, `partition_stats` (Falten, Summen, Escape-Breite je Partition), `rice_sums3` (exakte Rice-Summen für k, k+1, k+2 aller Partitionen einer Ordnung). `ScalarKernels` ist das Orakel.
+- `flac-cpu/src/portable.rs`: eine für Autovektorisierung geschriebene Fassung (`#[inline(always)]`); `variants.rs` kompiliert sie per `#[target_feature]` als `PortableKernels` (Baseline: SSE2 bzw. NEON auf AArch64), `Sse41Kernels` (32-Bit-Multiplikation `pmulld` statt SSE2-Emulation), `AvxKernels` (VEX, 256-Bit-Float), `Avx2Kernels`, `Avx512Kernels` (F/BW/VL). Auto wählt AVX-512 → AVX2 → AVX → SSE4.1 → Portable. Messung (Ryzen 7950X, alle Stufen auf derselben CPU erzwungen, movie Stufe 8, 32 Threads, `--backend cpu`): Portable 1,46 s, SSE4.1 1,31 s, AVX 1,17 s, AVX2 1,00 s, AVX-512 0,92 s; LPC-Residuum Ordnung 12: 5,37 / 2,28 / 2,63 / 1,30 µs. Alle Stufen byteidentisch. `dispatch.rs` wählt zur Laufzeit; `--cpu-optimization auto|scalar|portable|avx2|avx512`, eine nicht unterstützte explizite Wahl ist ein Fehler.
+- LPC-Residuum: 32-Bit-Lanes, wenn `(Σ|c| + 1) · max|x| < 2³¹` (dann ist jede Teilsumme und das Residuum exakt), sonst 64-Bit-Lanes mit Überlaufprüfung. Bei ≤ 17 Bit Samplebreite garantiert die Präzisionsgrenze den 32-Bit-Pfad.
+- Autokorrelation: über die Lags vektorisiert, jede Lag summiert weiter in aufsteigender Samplereihenfolge ab demselben Startwert wie `Iterator::sum` → bitgleiche f64-Ergebnisse (Rust reassoziiert und fusioniert nie). Der Test prüft die Bitmuster.
+- `rice_sums3`: `Σ⌊b/2⌋ = (Σb − Σ(b&1))/2`, `Σ⌊b/4⌋ = (Σb − Σ(b&3))/4` — ein 64-Bit-Akkumulator, zwei 32-Bit.
+- MD5-Eingabe: breitenspezialisierte Umwandlung (1/2/3/4 Byte). MD5 selbst (md-5, reines Rust, ~0,07 s für 57 MB) ist der serielle Boden bei niedrigen Stufen.
+- Differenztest `crates/flac-cpu/tests/kernels.rs`: alle auf der CPU verfügbaren Sätze gegen Skalar, inkl. 8…31 Bit, Extremwerte, Ordnung 1…32, Shift 0…15, Überlauffälle.
+
+## Messwerte (2026-12-03, Ryzen 9 7950X, 16 Kerne/32 Threads, AVX-512-Kernel)
+
+Größe relativ zu `flac` derselben Stufe (unverändert seit Phase 1, Bytes identisch); alle Ausgaben bestehen `flac -t -w`. Zeiten: bestes von 3 Läufen, Wandzeit inkl. Prozessstart.
+
+| Datei | flacgpu -5 | FLACCL -5 | flacgpu -8 | FLACCL -8 | Zeit -5 flacgpu/flac | Zeit -8 flacgpu/flac/FLACCL |
+|---|---:|---:|---:|---:|---|---|
+| test2.0 (17 s) | −0,60 % | −0,40 % | −0,54 % | −0,13 % | 0,04 / 0,04 s | 0,09 / 0,06 / 0,33 s |
+| test5.1 (33 s) | −1,87 % | +87,06 % | −2,71 % | +1,98 % | 0,07 / 0,07 s | 0,09 / 0,08 / 0,34 s |
+| testMono (120 s) | −0,21 % | +0,12 % | −0,12 % | +0,03 % | 0,06 / 0,06 s | 0,13 / 0,10 / 0,36 s |
+| movie-stereo16 (300 s) | −0,20 % | +0,08 % | −0,08 % | +0,30 % | 0,16 / 0,28 s | 0,94 / 0,67 / 0,53 s |
+| truehd 7.1/24 (61 s) | −0,15 % | +0,18 % | −1,53 % | +0,77 % | 0,20 / 0,22 s | 0,42 / 0,41 / 0,50 s |
+| dtsma 7.1/24/96 (21 s) | −0,19 % | +3,07 % | −0,32 % | +0,65 % | 0,17 / 0,16 s | 0,31 / 0,28 / 0,46 s |
+
+Phase-2-Gewinn gegenüber Phase 1 (gleiche Bytes, `tools/diffcheck.py`): Stufe 8 2,8–3,8×, Stufe 11 6,6–7,7×, Stufe 5 bis 1,8× (movie: 0,35 → 0,16 s), Stufe 0 0,22 → 0,14 s.
+
+Einzelthread, 64 Stereo-Rahmen à 4096 (`cargo bench -p flac-cpu`): Stufe 8 1166 → 254 ms, Stufe 5 72 → 21 ms. Kernel: LPC-Residuum Ordnung 12 25,3 → 1,3 µs, Autokorrelation 13 Lags 29 → 10,9 µs, exakte Rice-Suche über alle Ordnungen 37 → 7,6 µs.
+
+Skalierung Stufe 8 (movie): 8 Threads 2,84 s, 16 → 1,59 s, 32 → 0,94 s; rechengebunden.
+
+### Kosten der Suchbreite von Stufe 8 (Einzelthread, 64 Rahmen, relative Größe)
+
+| Variante | Zeit | Größe |
+|---|---:|---:|
+| Stufe 8 | 100 % | 550 951 B |
+| ohne exakte Partitionsordnungssuche | ~45 % | +6 B (+0,001 %) |
+| ohne Präzisionssuche | ~62 % | +146 B (+0,03 %) |
+| ohne beides | ~37 % | +155 B (+0,03 %) |
+| nur ein Fenster | ~21 % | +583 B (+0,11 %) |
+| Stereo geschätzt | ~51 % | +251 B (+0,05 %) |
+| nur Fixed | ~5 % | +9,4 % |
+| Stufe 5 | ~8 % | +2949 B (+0,54 %) |
+
+Die exakte Partitionsordnungssuche kostet in Stufe 8 über die Hälfte der Zeit für 0,001 %. Selur hat am 2026-12-03 entschieden: Stufe 8 bleibt unverändert (Qualität vor Tempo). Tempo kommt aus Kerneln und Backends, nicht aus schmalerer Suche.
+
+## Offene Punkte (nächste Schritte)
+
+1. `auto` bei wenigen Batches: truehd Stufe 11 auf dem M4 Pro 8,3 s statt 6,6 s (CPU), weil Warten auf die GPU und zwei Messbatches bei nur ~7 Batches zu viel kosten. Ideen: kleinere Batches im adaptiven Modus, GPU-Messung auf einem Teilbatch, CPU und GPU gleichzeitig arbeiten lassen.
+2. Variable Blockgröße (Bewertung in Phase 5: bis −0,36 % allein durch die beste feste Größe je Datei).
+3. GPU-Kernel weiter: Residuenphase (Fenster des Signals im Local Memory, wo der Platz reicht), Gerät-spezifische Work-Group-Größen.
+4. NEON auf dem M4 Pro geprüft (Differenztests, Byteidentität); SVE nicht umgesetzt (Apple hat kein SVE).
+5. MD5 ist bei Stufe 0–5 der serielle Engpass (~0,07 s je 57 MB); md-5 mit `asm`-Feature oder eigenes MD5 prüfen.
+6. `--benchmark`, FLAC-Eingabe (der Decoder existiert jetzt), Prüfung ganzer FLAC-Dateien (`--test`).
+7. Verteilbarer Testkorpus mit Prüfsummen; CI erst nach Anlegen eines GitHub-Remotes aktiv.
+8. Original-CLI-Kompatibilität prüfen (`-b`, `-p`, `--lax`, `--no-md5`, `--no-seektable`, `-f`, `-q` sind vorhanden; `--cpu-rice` entfällt).

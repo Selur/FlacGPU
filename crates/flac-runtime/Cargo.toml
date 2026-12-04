@@ -1,0 +1,24 @@
+[package]
+name = "flac-runtime"
+description = "Hardware detection, backend selection and the parallel encoding pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["opencl"]
+opencl = ["flac-gpu/opencl", "gpu"]
+# Apple only (ignored elsewhere); not hardware-validated yet, so `auto` never picks it.
+metal = ["flac-gpu/metal", "gpu"]
+# Internal: some GPU backend is compiled in.
+gpu = []
+
+[dependencies]
+flac-core.workspace = true
+flac-cpu.workspace = true
+flac-gpu.workspace = true
+flac-io.workspace = true
+md-5.workspace = true
+rayon.workspace = true
+thiserror.workspace = true

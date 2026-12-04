@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Exact residual-section size of FLAC predictor candidates: one work-group (threadgroup) per candidate.
+// Integer-only port of flac_core::encoding::rice::RiceScratch::choose (uncapped); results must match it bit for bit.
+// Shared by the OpenCL and Metal backends. The including prelude defines WG and the address-space and
+// barrier macros FN, GLOBAL, GLOBAL_RO, LOCAL, PRIVATE, BARRIER_LOCAL() and BARRIER_ALL().
+
+#define MAX_PARTS 256
+#define LEVELS (2 * MAX_PARTS - 1)
+#define MAX_RICE 30u
+#define MAX_RICE_METHOD0 14u
+#define INVALID 0xFFFFFFFFFFFFFFFFUL
+#define ESCAPED 0x80u
+
+typedef struct {
+    uint offset; // first sample of the candidate's signal in `samples`
+    uint n;      // block size
+    uint order;  // predictor order
+    uint shift;  // quantization shift
+    uint narrow; // 1: (sum|c| + 1) * max|x| < 2^31, so 32-bit arithmetic is exact
+    int coefs[32];
+} Job;
+
+// floor(log2(floor(sum / n))) for sum >= n, else 0; without a 64-bit division.
+FN uint mean_log2(ulong sum, ulong n) {
+    if (sum < n) return 0;
+    uint d = (uint)(clz(n) - clz(sum));
+    return (n << d) <= sum ? d : d - 1;
+}
+
+// Rice parameter with the lowest estimate n*(k+1) + (sum >> k); ties keep the lower k.
+FN uint estimate_param(ulong sum, ulong n, PRIVATE ulong *cost) {
+    uint k0 = mean_log2(sum, n);
+    uint lo = k0 > 0 ? k0 - 1 : 0u;
+    uint hi = min(k0 + 1, MAX_RICE);
+    ulong best = INVALID;
+    uint best_k = lo;
+    for (uint k = lo; k <= hi; k++) {
+        ulong c = n * (ulong)(k + 1) + (sum >> k);
+        if (c < best) {
+            best = c;
+            best_k = k;
+        }
+    }
+    *cost = best;
+    return best_k;
+}
+
+FN uint escape_width(uint magnitude, ulong sum) {
+    if (sum == 0) return 0;
+    if (magnitude == 0) return 1;
+    return 33u - (uint)clz(magnitude);
+}
+
+// Highest usable order up to max_po: divides the block and leaves the first partition non-empty.
+FN uint max_usable_order(uint n, uint order, uint max_po) {
+    uint po = max_po;
+    while (po > 0 && ((n % (1u << po)) != 0 || (n >> po) <= order)) po--;
+    return po;
+}
+
+// Tree reduction over the work-group: sum of `bits` and maximum of `k`; every work-item must call it and
+// receives the results. `red_bits`/`red_k` hold WG entries.
+FN ulong reduce(ulong bits, uint k, LOCAL ulong *red_bits, LOCAL uint *red_k, PRIVATE uint *max_k, uint lid) {
+    red_bits[lid] = bits;
+    red_k[lid] = k;
+    BARRIER_LOCAL();
+    for (uint stride = WG / 2; stride > 0; stride >>= 1) {
+        if (lid < stride) {
+            red_bits[lid] += red_bits[lid + stride];
+            red_k[lid] = max(red_k[lid], red_k[lid + stride]);
+        }
+        BARRIER_LOCAL();
+    }
+    ulong r = red_bits[0];
+    *max_k = red_k[0];
+    BARRIER_LOCAL();
+    return r;
+}
+
+// Sum of `count` values; every work-item must call it.
+FN ulong total(LOCAL const ulong *values, uint count, LOCAL ulong *red_bits, LOCAL uint *red_k, uint lid) {
+    ulong s = 0;
+    for (uint i = lid; i < count; i += WG) s += values[i];
+    uint unused;
+    return reduce(s, 0, red_bits, red_k, &unused, lid);
+}
+
+#define MAX_LEVELS 9
+
+// Exact sums of the finest partition `q` for the parameter `k`: [sum(u >> k), sum(u >> (k+1)), sum(u >> (k+2))]
+// via sum(b >> 1) = (sum(b) - sum(b & 1)) / 2 and sum(b >> 2) = (sum(b) - sum(b & 3)) / 4.
+FN void store_triple(LOCAL ulong *fine3, uint q, ulong a, uint odd, uint low) {
+    fine3[3 * q] = a;
+    fine3[3 * q + 1] = (a - odd) >> 1;
+    fine3[3 * q + 2] = (a - low) >> 2;
+}
+
+// Rice parameter hint of every partition of every order (hints[level(po) + p]); every work-item must call it.
+FN void all_hints(uint top, uint n, uint order, LOCAL const ulong *sums, LOCAL uint *hints, uint lid) {
+    for (uint i = lid; i < (2u << top) - 1; i += WG) {
+        uint po = 31 - clz(i + 1);
+        uint p = i + 1 - (1u << po);
+        ulong plen = n >> po;
+        ulong np = p == 0 ? plen - order : plen;
+        ulong cost;
+        hints[i] = estimate_param(sums[i], np, &cost);
+    }
+    BARRIER_LOCAL();
+}
+
+// Fills fine3 for order `po` by reading the folded residual once more.
+FN void fine_from_memory(uint po, uint top, uint n, uint order, GLOBAL const uint *f, LOCAL const uint *hints,
+                         LOCAL ulong *fine3, uint lid) {
+    const uint parts = 1u << top;
+    const uint flen = n >> top;
+    const uint up = top - po;
+    for (uint q = lid; q < parts; q += WG) {
+        uint h = hints[(1u << po) - 1 + (q >> up)];
+        uint k = h > 0 ? h - 1 : 0u;
+        uint start = q == 0 ? 0u : q * flen - order;
+        uint end = (q + 1) * flen - order;
+        ulong a = 0;
+        uint odd = 0, low = 0;
+        for (uint i = start; i < end; i++) {
+            uint base = f[i] >> k;
+            a += base;
+            odd += base & 1;
+            low += base & 3;
+        }
+        store_triple(fine3, q, a, odd, low);
+    }
+    BARRIER_LOCAL();
+}
+
+// Exact size at order `po` from fine3 (finest-partition sums for the parameters of order `po`).
+// Every work-item must call it; the result is valid in all of them.
+FN ulong finish_order(uint po, uint top, uint n, uint order, LOCAL const ulong *sums, LOCAL const uint *mags,
+                      LOCAL const uint *hints, LOCAL const ulong *fine3, LOCAL ulong *red_bits, LOCAL uint *red_k,
+                      uint lid) {
+    const uint count = 1u << po;
+    const uint level = count - 1;
+    const ulong plen = n >> po;
+    const uint up = top - po;
+    ulong my_bits = 0;
+    uint my_k = 0;
+    for (uint p = lid; p < count; p += WG) {
+        ulong acc[3] = {0, 0, 0};
+        for (uint q = p << up; q < (p + 1) << up; q++) {
+            acc[0] += fine3[3 * q];
+            acc[1] += fine3[3 * q + 1];
+            acc[2] += fine3[3 * q + 2];
+        }
+        ulong np = p == 0 ? plen - order : plen;
+        uint h = hints[level + p];
+        uint lo = h > 0 ? h - 1 : 0u;
+        uint hi = min(h + 1, MAX_RICE);
+        ulong best = INVALID;
+        uint best_k = lo;
+        for (uint k = lo; k <= hi; k++) {
+            ulong bits = np * (ulong)(k + 1) + acc[k - lo];
+            if (bits < best) {
+                best = bits;
+                best_k = k;
+            }
+        }
+        uint width = escape_width(mags[level + p], sums[level + p]);
+        if (width <= 31) {
+            ulong bits = 5 + np * (ulong)width;
+            if (bits < best) {
+                best = bits;
+                best_k = ESCAPED;
+            }
+        }
+        my_bits += best;
+        if (best_k != ESCAPED) my_k = max(my_k, best_k);
+    }
+    uint max_k;
+    ulong data = reduce(my_bits, my_k, red_bits, red_k, &max_k, lid);
+    ulong param_bits = max_k <= MAX_RICE_METHOD0 ? 4 : 5;
+    return 6 + (ulong)count * param_bits + data;
+}
+
+// Work-group storage, declared by the kernel entry point.
+#define EVALUATE_LOCALS                \
+    LOCAL int coefs[32];               \
+    LOCAL int ok;                      \
+    LOCAL ulong sums[LEVELS];          \
+    LOCAL uint mags[LEVELS];           \
+    LOCAL ulong estimates[LEVELS];     \
+    LOCAL uint hints[LEVELS];          \
+    LOCAL ulong fine3[3 * MAX_PARTS];  \
+    LOCAL ulong red_bits[WG];          \
+    LOCAL uint red_k[WG];
+
+#define EVALUATE_LOCAL_ARGS coefs, &ok, sums, mags, estimates, hints, fine3, red_bits, red_k
+
+FN void evaluate_body(GLOBAL_RO int *samples, GLOBAL_RO Job *jobs, GLOBAL uint *scratch, GLOBAL ulong *results,
+                      uint first_job, uint scratch_stride, uint min_po, uint max_po, uint exact_all,
+                      uint lid, uint g,
+                      LOCAL int *coefs, LOCAL int *ok, LOCAL ulong *sums, LOCAL uint *mags,
+                      LOCAL ulong *estimates, LOCAL uint *hints, LOCAL ulong *fine3,
+                      LOCAL ulong *red_bits, LOCAL uint *red_k) {
+    GLOBAL_RO Job *job = &jobs[first_job + g];
+    const uint n = job->n;
+    const uint order = job->order;
+    const uint shift = job->shift;
+    GLOBAL_RO int *x = samples + job->offset;
+    GLOBAL uint *f = scratch + (ulong)g * scratch_stride;
+
+    if (lid < 32) coefs[lid] = job->coefs[lid];
+    if (lid == 0) *ok = 1;
+    BARRIER_LOCAL();
+
+    // Residual, overflow check and zigzag fold.
+    const uint m = n - order;
+    if (job->narrow) {
+        // Every partial sum and the residual provably fit 32 bits.
+        for (uint t = lid; t < m; t += WG) {
+            int sum = 0;
+            for (uint j = 0; j < order; j++) sum += coefs[j] * x[t + order - 1 - j];
+            int r = x[t + order] - (sum >> shift);
+            f[t] = ((uint)r << 1) ^ (uint)(r >> 31);
+        }
+    } else {
+        int bad = 0;
+        for (uint t = lid; t < m; t += WG) {
+            long sum = 0;
+            for (uint j = 0; j < order; j++) sum += (long)coefs[j] * (long)x[t + order - 1 - j];
+            long r = (long)x[t + order] - (sum >> shift);
+            bad |= r != (long)(int)r;
+            int ri = (int)r;
+            f[t] = ((uint)ri << 1) ^ (uint)(ri >> 31);
+        }
+        if (bad) *ok = 0;
+    }
+    BARRIER_ALL();
+    if (!*ok) {
+        if (lid == 0) results[first_job + g] = INVALID;
+        return;
+    }
+
+    // Statistics of the finest usable partition order, then every coarser order.
+    const uint top = max_usable_order(n, order, max_po);
+    const uint bottom = min(min_po, top);
+    const uint parts = 1u << top;
+    const uint flen = n >> top;
+    for (uint q = lid; q < parts; q += WG) {
+        uint start = q == 0 ? 0u : q * flen - order;
+        uint end = (q + 1) * flen - order;
+        ulong s = 0;
+        uint mg = 0;
+        for (uint i = start; i < end; i++) {
+            uint u = f[i];
+            s += u;
+            mg |= u >> 1;
+        }
+        sums[parts - 1 + q] = s;
+        mags[parts - 1 + q] = mg;
+    }
+    BARRIER_LOCAL();
+    for (int po = (int)top - 1; po >= 0; po--) {
+        uint count = 1u << po;
+        uint dst = count - 1;
+        uint src = (2u << po) - 1;
+        for (uint p = lid; p < count; p += WG) {
+            sums[dst + p] = sums[src + 2 * p] + sums[src + 2 * p + 1];
+            mags[dst + p] = mags[src + 2 * p] | mags[src + 2 * p + 1];
+        }
+        BARRIER_LOCAL();
+    }
+
+    all_hints(top, n, order, sums, hints, lid);
+    ulong best;
+    if (!exact_all) {
+        // The order with the best estimate (ties: lower order) is coded exactly.
+        for (uint i = lid; i < (2u << top) - 1; i += WG) {
+            uint po = 31 - clz(i + 1);
+            uint p = i + 1 - (1u << po);
+            ulong plen = n >> po;
+            ulong np = p == 0 ? plen - order : plen;
+            ulong cost;
+            estimate_param(sums[i], np, &cost);
+            estimates[i] = 4 + cost;
+        }
+        BARRIER_LOCAL();
+        ulong best_estimate = INVALID;
+        uint best_po = top;
+        for (int po = (int)top; po >= (int)bottom; po--) {
+            ulong estimate = total(estimates + ((1u << po) - 1), 1u << po, red_bits, red_k, lid);
+            if (estimate <= best_estimate) {
+                best_estimate = estimate;
+                best_po = (uint)po;
+            }
+        }
+        fine_from_memory(best_po, top, n, order, f, hints, fine3, lid);
+        best = finish_order(best_po, top, n, order, sums, mags, hints, fine3, red_bits, red_k, lid);
+    } else {
+        best = INVALID;
+#if WG >= MAX_PARTS
+        // One pass over the residual: each work-item sums its finest partition for the parameters of every
+        // order at once (registers), then each order is finished from local memory.
+        const uint levels = top - bottom + 1;
+        ulong a[MAX_LEVELS];
+        uint odd[MAX_LEVELS], low[MAX_LEVELS], k[MAX_LEVELS];
+        for (uint l = 0; l < MAX_LEVELS; l++) {
+            a[l] = 0;
+            odd[l] = 0;
+            low[l] = 0;
+            k[l] = 0;
+        }
+        const uint q = lid;
+        if (q < parts) {
+            for (uint l = 0; l < levels; l++) {
+                uint po = top - l;
+                uint h = hints[(1u << po) - 1 + (q >> l)];
+                k[l] = h > 0 ? h - 1 : 0u;
+            }
+            uint start = q == 0 ? 0u : q * flen - order;
+            uint end = (q + 1) * flen - order;
+            for (uint i = start; i < end; i++) {
+                uint u = f[i];
+                for (uint l = 0; l < MAX_LEVELS; l++) {
+                    if (l < levels) {
+                        uint base = u >> k[l];
+                        a[l] += base;
+                        odd[l] += base & 1;
+                        low[l] += base & 3;
+                    }
+                }
+            }
+        }
+        for (uint l = 0; l < levels; l++) {
+            if (q < parts) store_triple(fine3, q, a[l], odd[l], low[l]);
+            BARRIER_LOCAL();
+            ulong bits = finish_order(top - l, top, n, order, sums, mags, hints, fine3, red_bits, red_k, lid);
+            if (bits <= best) best = bits;
+        }
+#else
+        for (int po = (int)top; po >= (int)bottom; po--) {
+            fine_from_memory((uint)po, top, n, order, f, hints, fine3, lid);
+            ulong bits = finish_order((uint)po, top, n, order, sums, mags, hints, fine3, red_bits, red_k, lid);
+            if (bits <= best) best = bits;
+        }
+#endif
+    }
+    if (lid == 0) results[first_job + g] = best;
+}

@@ -1,0 +1,10 @@
+[package]
+name = "flac-core"
+description = "Backend-neutral FLAC format, bitstream and exact-cost encoding core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true

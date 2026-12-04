@@ -1,0 +1,9 @@
+/target/
+*.tmp
+*.flac
+*.wav
+!/tests/audio/**/*.flac
+!/tests/audio/**/*.wav
+/dist/
+/local/
+__pycache__/

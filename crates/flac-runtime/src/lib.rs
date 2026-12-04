@@ -1,0 +1,26 @@
+//! Hardware detection, backend selection and the parallel encoding pipeline.
+
+pub mod configuration;
+pub mod hardware;
+pub mod scheduler;
+
+pub use configuration::{Backend, EncodeOptions};
+pub use scheduler::{EncodeStats, Output, encode};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Core(#[from] flac_core::Error),
+    #[error(transparent)]
+    Input(#[from] flac_io::IoError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Config(String),
+    #[error("GPU: {0}")]
+    Gpu(String),
+    #[error("verification failed: {0}")]
+    Verify(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

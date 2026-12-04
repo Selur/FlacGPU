@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./target/**/*)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'Lies zuerst docs/CLAUDE.md (Grundregeln, Lesen nach Bereich) und, falls vorhanden, local/README.md (Rechnerspezifisches: Toolchain, Testrechner, Korpus).'"
+          }
+        ]
+      }
+    ]
+  }
+}

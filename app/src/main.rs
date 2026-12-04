@@ -1,0 +1,270 @@
+//! flacgpu command line.
+
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context, bail};
+use clap::{Parser, ValueEnum};
+use flac_core::encoding::config::{DEFAULT_LEVEL, MAX_LEVEL};
+use flac_io::{PcmFormat, RawSpec};
+use flac_runtime::configuration::{BackendKind, CpuOptimization};
+use flac_runtime::{Backend, EncodeOptions, Output};
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BackendArg {
+    Auto,
+    Cpu,
+    Opencl,
+    Metal,
+    Cuda,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CpuOptArg {
+    Auto,
+    Scalar,
+    Portable,
+    Sse41,
+    Avx,
+    Avx2,
+    Avx512,
+}
+
+/// Native FLAC encoder with CPU and GPU backends.
+#[derive(Parser, Debug)]
+#[command(version, about, after_help = "Compression levels can also be given as -0 .. -11.")]
+struct Cli {
+    /// Input WAV/RF64 file, or "-" for stdin.
+    #[arg(required_unless_present_any = ["list_devices", "show_config"])]
+    input: Option<PathBuf>,
+
+    /// Output FLAC file, or "-" for stdout (default: input with .flac extension).
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+
+    /// Compression level 0..=11.
+    #[arg(short = 'l', long, default_value_t = DEFAULT_LEVEL, value_parser = clap::value_parser!(u8).range(0..=MAX_LEVEL as i64))]
+    level: u8,
+
+    /// Block size in samples (default: about 100 ms of audio).
+    #[arg(short = 'b', long)]
+    block_size: Option<usize>,
+
+    /// Override the maximum LPC order of the level.
+    #[arg(long)]
+    max_lpc_order: Option<usize>,
+
+    /// Padding block size in bytes.
+    #[arg(short, long, default_value_t = 4096)]
+    padding: u32,
+
+    /// Allow settings outside the FLAC streamable subset.
+    #[arg(long)]
+    lax: bool,
+
+    /// Decode every frame after encoding and compare it with the input.
+    #[arg(short = 'V', long)]
+    verify: bool,
+
+    /// Omit the STREAMINFO MD5 checksum.
+    #[arg(long)]
+    no_md5: bool,
+
+    /// Omit the seek table.
+    #[arg(long)]
+    no_seektable: bool,
+
+    /// Replace an existing output file.
+    #[arg(short, long)]
+    force: bool,
+
+    /// No progress or summary output.
+    #[arg(short, long)]
+    quiet: bool,
+
+    /// Execution backend.
+    #[arg(long, value_enum, default_value = "auto")]
+    backend: BackendArg,
+
+    /// GPU device index from --list-devices.
+    #[arg(long)]
+    gpu_device: Option<usize>,
+
+    /// CPU code path.
+    #[arg(long, value_enum, default_value = "auto")]
+    cpu_optimization: CpuOptArg,
+
+    /// Worker threads (0 or omitted: all logical CPUs).
+    #[arg(long)]
+    threads: Option<usize>,
+
+    /// Treat the input as headerless little-endian PCM.
+    #[arg(long, requires_all = ["raw_rate", "raw_channels", "raw_bits"])]
+    raw: bool,
+    #[arg(long)]
+    raw_rate: Option<u32>,
+    #[arg(long)]
+    raw_channels: Option<u32>,
+    /// Significant bits per raw sample; stored in whole bytes.
+    #[arg(long)]
+    raw_bits: Option<u32>,
+
+    /// Show CPU features, kernels and GPU devices.
+    #[arg(long)]
+    list_devices: bool,
+
+    /// Print the effective encoder configuration and exit.
+    #[arg(long)]
+    show_config: bool,
+}
+
+/// Rewrites "-N" level shorthands into "--level N".
+fn expand_level_shorthand(args: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for a in args {
+        match a.strip_prefix('-').and_then(|n| n.parse::<u8>().ok()) {
+            Some(level) if !a.starts_with("--") => {
+                out.push("--level".into());
+                out.push(level.to_string());
+            }
+            _ => out.push(a),
+        }
+    }
+    out
+}
+
+fn options(cli: &Cli) -> EncodeOptions {
+    EncodeOptions {
+        level: cli.level,
+        block_size: cli.block_size,
+        max_lpc_order: cli.max_lpc_order,
+        lax: cli.lax,
+        padding: cli.padding,
+        md5: !cli.no_md5,
+        verify: cli.verify,
+        seek_table: !cli.no_seektable,
+        threads: cli.threads,
+        backend: match cli.backend {
+            BackendArg::Auto => Backend::Auto,
+            BackendArg::Cpu => Backend::Cpu,
+            BackendArg::Opencl => Backend::Gpu(BackendKind::OpenCl),
+            BackendArg::Metal => Backend::Gpu(BackendKind::Metal),
+            BackendArg::Cuda => Backend::Gpu(BackendKind::Cuda),
+        },
+        gpu_device: cli.gpu_device,
+        cpu_optimization: match cli.cpu_optimization {
+            CpuOptArg::Auto => CpuOptimization::Auto,
+            CpuOptArg::Scalar => CpuOptimization::Scalar,
+            CpuOptArg::Portable => CpuOptimization::Portable,
+            CpuOptArg::Sse41 => CpuOptimization::Sse41,
+            CpuOptArg::Avx => CpuOptimization::Avx,
+            CpuOptArg::Avx2 => CpuOptimization::Avx2,
+            CpuOptArg::Avx512 => CpuOptimization::Avx512,
+        },
+    }
+}
+
+fn default_output(input: &std::path::Path) -> anyhow::Result<PathBuf> {
+    if input.as_os_str() == "-" {
+        bail!("reading from stdin needs -o");
+    }
+    Ok(input.with_extension("flac"))
+}
+
+fn run(cli: Cli) -> anyhow::Result<()> {
+    if cli.list_devices {
+        print!("{}", flac_runtime::hardware::report());
+        return Ok(());
+    }
+    let opts = options(&cli);
+    if cli.show_config {
+        let rate = cli.raw_rate.unwrap_or(44100);
+        println!("{:#?}", opts.encoder_config(rate)?);
+        println!(
+            "threads: {}, backend: {:?}, kernels: {}",
+            opts.thread_count(),
+            opts.resolve_backend()?,
+            opts.kernels()?.name()
+        );
+        return Ok(());
+    }
+    opts.resolve_backend()?;
+    opts.kernels()?;
+    let input = cli.input.clone().expect("clap enforces input");
+    let raw = cli.raw.then(|| {
+        let bits = cli.raw_bits.unwrap();
+        RawSpec {
+            format: PcmFormat {
+                sample_rate: cli.raw_rate.unwrap(),
+                channels: cli.raw_channels.unwrap(),
+                bits_per_sample: bits,
+                channel_mask: 0,
+            },
+            container_bytes: bits.div_ceil(8) as usize,
+        }
+    });
+    let output_path = match &cli.output {
+        Some(p) => p.clone(),
+        None => default_output(&input)?,
+    };
+    let output = if output_path.as_os_str() == "-" {
+        Output::Stdout
+    } else {
+        let same = match (std::fs::canonicalize(&input), std::fs::canonicalize(&output_path)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if same {
+            bail!("input and output are the same file");
+        }
+        Output::File { path: output_path.clone(), overwrite: cli.force }
+    };
+    let source = flac_io::open_input(&input, raw).with_context(|| format!("opening {}", input.display()))?;
+    let fmt = source.format();
+    let show_progress = !cli.quiet && std::io::stderr().is_terminal();
+    if !cli.quiet {
+        eprintln!(
+            "{} | {} Hz, {}-bit, {} ch | level {} | {} threads",
+            input.display(),
+            fmt.sample_rate,
+            fmt.bits_per_sample,
+            fmt.channels,
+            cli.level,
+            opts.thread_count()
+        );
+    }
+    let mut progress = |done: u64, total: Option<u64>| {
+        if show_progress {
+            if let Some(t) = total.filter(|&t| t > 0) {
+                eprint!("\r{:5.1}%", done as f64 * 100.0 / t as f64);
+            }
+        }
+    };
+    let stats = flac_runtime::encode(source, output, &opts, &mut progress)?;
+    if !cli.quiet {
+        let secs = stats.elapsed.as_secs_f64();
+        let audio = stats.samples as f64 / fmt.sample_rate as f64;
+        eprintln!(
+            "\r{} samples, {} frames, ratio {:.4}, {:.2} s, {:.1}x realtime, {}",
+            stats.samples,
+            stats.frames,
+            stats.output_bytes as f64 / stats.input_bytes.max(1) as f64,
+            secs,
+            audio / secs.max(1e-9),
+            stats.engine
+        );
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse_from(expand_level_shorthand(std::env::args()));
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("flacgpu: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

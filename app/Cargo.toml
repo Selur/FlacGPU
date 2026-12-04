@@ -1,0 +1,27 @@
+[package]
+name = "flacgpu"
+description = "Native GPU/CPU accelerated FLAC encoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "flacgpu"
+path = "src/main.rs"
+
+[features]
+default = ["opencl"]
+# GPU backends load their runtime libraries at run time; a build without them is CPU-only.
+opencl = ["flac-runtime/opencl"]
+metal = ["flac-runtime/metal"]
+
+[dependencies]
+flac-core.workspace = true
+flac-io.workspace = true
+flac-runtime.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+flac-io.workspace = true

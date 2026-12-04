@@ -1,0 +1,67 @@
+# FlacGPU
+
+A native, cross-platform FLAC encoder inspired by [FLACCL](https://github.com/LasmGratel/FLACCL), written in Rust. No .NET runtime.
+
+**Status:** multithreaded CPU encoder with runtime-selected AVX2/AVX-512 kernels (portable/NEON elsewhere) an OpenCL GPU backend and a Metal backend for macOS (`--features metal`, validated on Apple M4 Pro). CUDA is not planned: on NVIDIA the same kernel runs through OpenCL.
+
+The GPU evaluates predictor candidates with integer arithmetic only; analysis and the final choice stay on the CPU, so CPU and GPU produce byte-identical files on every device.
+
+Every subframe is chosen by its exact encoded size, and the output decodes bit-exactly with the reference `flac`.
+
+## Usage
+
+```
+flacgpu input.wav                     # writes input.flac, level 8
+flacgpu input.wav -o out.flac -5      # compression levels -0 .. -11 (9..11 need --lax at <= 48 kHz)
+flacgpu - -o out.flac < input.wav     # stdin
+flacgpu input.wav -o - > out.flac     # stdout (no seek table, MD5 left empty)
+flacgpu --raw --raw-rate 44100 --raw-channels 2 --raw-bits 16 input.pcm -o out.flac
+flacgpu input.wav --backend opencl    # always evaluate on the GPU (auto picks CPU or GPU per batch by measurement)
+flacgpu --list-devices                # CPU features, kernels, GPU devices
+flacgpu --show-config -8              # effective encoder settings
+```
+
+Options: `-V/--verify` (decode every frame and compare), `-b/--block-size`, `--max-lpc-order`, `-p/--padding`, `--lax`, `--no-md5`, `--no-seektable`, `-f/--force`, `-q/--quiet`, `--threads`, `--backend auto|cpu|opencl|metal|cuda`, `--gpu-device`, `--cpu-optimization auto|scalar|portable|sse41|avx|avx2|avx512`.
+
+Input: WAV/RF64 (PCM or WAVE_FORMAT_EXTENSIBLE), 4–24 bits, 1–8 channels.
+
+## Requirements and backends
+
+- **CPU**: any x86-64 or ARM64 CPU. On x86-64 the best of SSE2, SSE4.1, AVX, AVX2 and AVX-512 kernels is picked at run time (`--list-devices` shows them); all produce identical files, on every platform.
+- **OpenCL** (Windows, Linux): a GPU driver with an OpenCL runtime (NVIDIA, AMD, Intel). OpenCL is loaded at run time;
+  without it the encoder runs on the CPU.
+- **Metal** (macOS): build with `--features metal`; `auto` uses it when it measures faster, `--backend metal` forces it.
+- `--backend auto` (default) starts on the CPU, opens a discrete GPU in the background only when the remaining work
+  justifies it, and then uses whichever path measures faster per batch. Output is identical either way.
+- An explicitly requested backend that cannot start is an error; `auto` falls back to the CPU silently.
+
+Diagnostics: `--list-devices` lists CPU features, available kernel sets and GPU devices; `--show-config` prints the
+effective settings; the summary line names the engine(s) used; `FLACGPU_TIMING=1` prints GPU phase timings and the
+scheduler's decisions.
+
+## Building
+
+Requires Rust 1.85 or later.
+
+```
+cargo build --release
+cargo build --release --no-default-features   # CPU-only build (no OpenCL support)
+cargo test --workspace        # round-trip tests use the reference `flac` (FLACGPU_REF_FLAC or PATH), skipped without it
+python tools/package.py       # dist/flacgpu-<version>-<target>.zip (add --no-default-features for a CPU-only build)
+```
+
+## Layout
+
+| Crate | Purpose |
+|---|---|
+| `crates/flac-core` | FLAC format, bitstream, scalar reference encoder, stream writer |
+| `crates/flac-cpu` | CPU feature detection and kernel dispatch |
+| `crates/flac-gpu` | GPU backends |
+| `crates/flac-io` | PCM input |
+| `crates/flac-runtime` | Configuration, backend selection, parallel pipeline |
+| `app` | `flacgpu` command line |
+
+## License
+
+LGPL-2.1-or-later, see [LICENSE](LICENSE). Third-party crates: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)
+(regenerate with `tools/third_party.py`).

@@ -1,0 +1,848 @@
+//! Batch pipeline: read PCM, encode frames in parallel, write them in order, finalize metadata.
+
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use flac_core::encoding::frame::FrameFormat;
+#[cfg(feature = "gpu")]
+use flac_core::encoding::frame::FramePlan;
+use flac_core::format::metadata::default_channel_mask;
+use flac_core::stream::{StreamParams, StreamWriter};
+use flac_core::{EncoderConfig, FrameEncoder};
+use flac_io::{PcmFormat, PcmSource};
+use md5::{Digest, Md5};
+use rayon::prelude::*;
+
+use crate::configuration::Backend;
+use crate::{EncodeOptions, Error, Result};
+
+/// Smallest OpenCL GPU `--backend auto` uses; integrated GPUs are slower than the CPU kernels.
+#[cfg(feature = "gpu")]
+const AUTO_GPU_MIN_COMPUTE_UNITS: u32 = 16;
+
+/// GPU for `--backend auto`: Metal where compiled in (Apple GPUs), else an OpenCL GPU with enough compute units.
+#[cfg(feature = "gpu")]
+fn open_auto_gpu(device: Option<usize>) -> Option<Box<dyn flac_gpu::Evaluator>> {
+    use flac_gpu::BackendKind;
+    if flac_gpu::compiled_backends().contains(&BackendKind::Metal) {
+        if let Ok(gpu) = flac_gpu::open(BackendKind::Metal, device) {
+            return Some(gpu);
+        }
+    }
+    flac_gpu::open(BackendKind::OpenCl, device).ok().filter(|g| g.device().compute_units >= AUTO_GPU_MIN_COMPUTE_UNITS)
+}
+/// Seek point spacing in seconds.
+const SEEK_INTERVAL_SECONDS: u64 = 10;
+/// Frames per batch and thread; batches amortize scheduling and keep all threads busy.
+const FRAMES_PER_THREAD: usize = 8;
+
+pub enum Output {
+    /// Written to a temporary file next to the target, then renamed.
+    File {
+        path: PathBuf,
+        overwrite: bool,
+    },
+    Stdout,
+}
+
+#[derive(Clone, Debug)]
+pub struct EncodeStats {
+    pub samples: u64,
+    pub frames: u64,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub elapsed: Duration,
+    pub format: PcmFormat,
+    /// Where candidates were evaluated, e.g. "CPU (avx512)" or "OpenCL: <device>".
+    pub engine: String,
+}
+
+/// Progress callback: (samples done, total samples if known).
+pub type Progress<'a> = &'a mut dyn FnMut(u64, Option<u64>);
+
+pub fn encode(
+    mut source: Box<dyn PcmSource>,
+    output: Output,
+    opts: &EncodeOptions,
+    progress: Progress,
+) -> Result<EncodeStats> {
+    let start = Instant::now();
+    let format = source.format();
+    let cfg = opts.encoder_config(format.sample_rate)?;
+    let backend = opts.resolve_backend()?;
+    let total = source.total_samples();
+    let seekable = matches!(output, Output::File { .. });
+    let mut comments = Vec::new();
+    if format.channel_mask != 0 && format.channel_mask != default_channel_mask(format.channels) {
+        comments.push(format!("WAVEFORMATEXTENSIBLE_CHANNEL_MASK={:#06x}", format.channel_mask));
+    }
+    let params = StreamParams {
+        sample_rate: format.sample_rate,
+        channels: format.channels,
+        bits_per_sample: format.bits_per_sample,
+        block_size: cfg.block_size as u32,
+        total_samples: total,
+        seek_interval: (opts.seek_table && seekable).then_some(SEEK_INTERVAL_SECONDS * format.sample_rate as u64),
+        padding: opts.padding,
+        vendor: format!("FlacGPU {}", env!("CARGO_PKG_VERSION")),
+        comments,
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(opts.thread_count())
+        .build()
+        .map_err(|e| Error::Config(format!("thread pool: {e}")))?;
+    let kernels = opts.kernels()?;
+    let engine = Engine::open(backend, opts)?;
+    let mut pipeline = Pipeline {
+        cfg,
+        kernels,
+        format,
+        md5: opts.md5.then(Md5::new),
+        pool,
+        engine,
+        usage: EngineUsage::default(),
+        verify: opts.verify,
+    };
+
+    let (samples, frames, output_bytes) = match output {
+        Output::Stdout => {
+            let mut writer = StreamWriter::new(BufWriter::with_capacity(1 << 20, std::io::stdout().lock()), &params)?;
+            pipeline.run(source.as_mut(), &mut writer, total, progress)?;
+            let (s, b) = (writer.samples_written(), writer.bytes_written());
+            writer.finish()?;
+            (s, s.div_ceil(pipeline.cfg.block_size as u64), b)
+        }
+        Output::File { path, overwrite } => {
+            if !overwrite && path.exists() {
+                return Err(Error::Config(format!("{} exists (use --force to replace it)", path.display())));
+            }
+            let dir =
+                path.parent().filter(|p| !p.as_os_str().is_empty()).map(PathBuf::from).unwrap_or_else(|| ".".into());
+            let tmp = dir.join(format!(".flacgpu-{}.tmp", std::process::id()));
+            let result = (|| -> Result<(u64, u64, u64)> {
+                let file = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+                let mut writer = StreamWriter::new(file, &params)?;
+                pipeline.run(source.as_mut(), &mut writer, total, progress)?;
+                let (s, b) = (writer.samples_written(), writer.bytes_written());
+                let md5 = pipeline.md5.take().map(|m| m.finalize().into());
+                let (file, _) = writer.finish_seekable(md5)?;
+                file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+                Ok((s, s.div_ceil(pipeline.cfg.block_size as u64), b))
+            })();
+            match result {
+                Ok(r) => {
+                    if overwrite && path.exists() {
+                        fs::remove_file(&path)?;
+                    }
+                    fs::rename(&tmp, &path)?;
+                    r
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+    };
+    Ok(EncodeStats {
+        samples,
+        frames,
+        input_bytes: samples * format.channels as u64 * format.md5_bytes() as u64,
+        output_bytes,
+        elapsed: start.elapsed(),
+        format,
+        engine: pipeline.usage.describe(kernels),
+    })
+}
+
+struct Pipeline {
+    cfg: EncoderConfig,
+    kernels: &'static dyn flac_core::DspKernels,
+    format: PcmFormat,
+    md5: Option<Md5>,
+    pool: rayon::ThreadPool,
+    engine: Engine,
+    usage: EngineUsage,
+    verify: bool,
+}
+
+/// Which paths encoded how many frames (for the summary line).
+#[derive(Default)]
+struct EngineUsage {
+    cpu_frames: u64,
+    gpu_frames: u64,
+    gpu_name: Option<String>,
+}
+
+impl EngineUsage {
+    fn describe(&self, kernels: &dyn flac_core::DspKernels) -> String {
+        let cpu = format!("CPU ({})", kernels.name());
+        match &self.gpu_name {
+            Some(gpu) if self.cpu_frames == 0 => format!("{gpu} + {cpu}"),
+            Some(gpu) if self.gpu_frames > 0 => {
+                format!("{cpu} {} frames, {gpu} {} frames", self.cpu_frames, self.gpu_frames)
+            }
+            _ => cpu,
+        }
+    }
+}
+
+/// Where predictor candidates are evaluated.
+enum Engine {
+    /// Search and evaluation on the CPU threads.
+    Cpu,
+    /// Analysis on the CPU, exact candidate evaluation on a GPU for every batch.
+    #[cfg(feature = "gpu")]
+    Gpu(Box<dyn flac_gpu::Evaluator>),
+    /// Per batch the faster of CPU and GPU path by measurement. The GPU (OpenCL device index or the best
+    /// GPU) is opened in the background once the projected CPU time justifies it.
+    #[cfg(feature = "gpu")]
+    Adaptive(Option<usize>),
+}
+
+impl Engine {
+    fn open(backend: Backend, opts: &EncodeOptions) -> Result<Self> {
+        match backend {
+            Backend::Cpu => Ok(Engine::Cpu),
+            Backend::Auto => Ok(Self::auto(opts)),
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(kind) => Ok(Engine::Gpu(flac_gpu::open(kind, opts.gpu_device).map_err(|e| Error::Gpu(e.0))?)),
+            #[cfg(not(feature = "gpu"))]
+            Backend::Gpu(kind) => Err(Error::Config(format!("the {kind} backend is not available in this build"))),
+        }
+    }
+
+    /// Automatic choice: CPU and, if a suitable GPU starts in the background, whichever path is faster.
+    fn auto(opts: &EncodeOptions) -> Self {
+        #[cfg(feature = "gpu")]
+        {
+            Engine::Adaptive(opts.gpu_device)
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = opts;
+            Engine::Cpu
+        }
+    }
+}
+
+/// Signed little-endian bytes of `samples`, `width` bytes each, the representation FLAC's MD5 covers.
+fn md5_input(samples: &[i32], width: usize, out: &mut Vec<u8>) {
+    out.resize(samples.len() * width, 0);
+    match width {
+        1 => out.iter_mut().zip(samples).for_each(|(o, &s)| *o = s as u8),
+        2 => out.chunks_exact_mut(2).zip(samples).for_each(|(o, &s)| o.copy_from_slice(&(s as i16).to_le_bytes())),
+        3 => out.chunks_exact_mut(3).zip(samples).for_each(|(o, &s)| o.copy_from_slice(&s.to_le_bytes()[..3])),
+        _ => out.chunks_exact_mut(4).zip(samples).for_each(|(o, &s)| o.copy_from_slice(&s.to_le_bytes())),
+    }
+}
+
+/// Decodes an encoded frame and compares it with its input (`--verify`).
+fn verify_frame(frame: &[u8], input: &[&[i32]], stream: flac_core::decode::StreamFormat, number: u64) -> Result<()> {
+    let decoded = flac_core::decode::decode_frame(frame, stream)
+        .map_err(|e| Error::Verify(format!("frame {number} does not decode: {e}")))?;
+    if decoded.length != frame.len() || decoded.number != number {
+        return Err(Error::Verify(format!("frame {number}: header or length mismatch")));
+    }
+    for (ch, (got, want)) in decoded.channels.iter().zip(input).enumerate() {
+        if let Some(i) = got.iter().zip(want.iter()).position(|(a, b)| a != b) {
+            return Err(Error::Verify(format!("frame {number}, channel {ch}, sample {i}: {} != {}", got[i], want[i])));
+        }
+    }
+    Ok(())
+}
+
+/// Deinterleaved samples of one batch; buffers are recycled between the reader and the encoder.
+#[derive(Default)]
+struct Batch {
+    channels: Vec<Vec<i32>>,
+    samples: usize,
+}
+
+/// Batches in flight between reader and encoder (one being read, one queued, one being encoded).
+const BATCHES_IN_FLIGHT: usize = 3;
+
+impl Pipeline {
+    /// Reads, hashes and deinterleaves on a reader thread while the pool encodes the previous batch.
+    fn run<W: Write>(
+        &mut self,
+        source: &mut dyn PcmSource,
+        writer: &mut StreamWriter<W>,
+        total: Option<u64>,
+        progress: Progress,
+    ) -> Result<()> {
+        let bs = self.cfg.block_size;
+        let nch = self.format.channels as usize;
+        let threads = self.pool.current_num_threads();
+        let batch_frames = (threads * FRAMES_PER_THREAD).max(4);
+        let md5_width = self.format.md5_bytes();
+        let mut md5 = self.md5.take();
+
+        let (to_encoder, from_reader) = mpsc::sync_channel::<Batch>(BATCHES_IN_FLIGHT - 1);
+        let (to_reader, from_encoder) = mpsc::channel::<Batch>();
+        for _ in 0..BATCHES_IN_FLIGHT {
+            to_reader.send(Batch { channels: vec![Vec::new(); nch], samples: 0 }).expect("receiver alive");
+        }
+
+        let (read_result, encode_result) = std::thread::scope(|scope| {
+            let reader = scope.spawn(move || -> Result<Option<Md5>> {
+                let mut interleaved = Vec::new();
+                let mut md5_bytes = Vec::new();
+                // The first batch is small so adaptive scheduling has a measurement early.
+                let mut frames = threads.max(4);
+                // Ends when the input ends or the encoder stops taking batches.
+                while let Ok(mut batch) = from_encoder.recv() {
+                    interleaved.clear();
+                    let got = source.read(&mut interleaved, frames * bs)?;
+                    frames = batch_frames;
+                    if got == 0 {
+                        break;
+                    }
+                    if let Some(m) = md5.as_mut() {
+                        md5_input(&interleaved, md5_width, &mut md5_bytes);
+                        m.update(&md5_bytes);
+                    }
+                    for (ch, buf) in batch.channels.iter_mut().enumerate() {
+                        buf.clear();
+                        buf.extend(interleaved.iter().skip(ch).step_by(nch));
+                    }
+                    batch.samples = got;
+                    if to_encoder.send(batch).is_err() || got % bs != 0 {
+                        break;
+                    }
+                }
+                Ok(md5)
+            });
+            let encode_result = match std::mem::replace(&mut self.engine, Engine::Cpu) {
+                Engine::Cpu => self.encode_batches(from_reader, to_reader, writer, total, progress),
+                #[cfg(feature = "gpu")]
+                Engine::Gpu(gpu) => {
+                    self.encode_batches_gpu(GpuSource::Ready(gpu), from_reader, to_reader, writer, total, progress)
+                }
+                #[cfg(feature = "gpu")]
+                Engine::Adaptive(device) => {
+                    self.encode_batches_gpu(GpuSource::Lazy(device), from_reader, to_reader, writer, total, progress)
+                }
+            };
+            (reader.join().expect("reader thread panicked"), encode_result)
+        });
+        self.md5 = read_result?;
+        encode_result
+    }
+
+    /// Encodes batches as they arrive and writes their frames in order.
+    fn encode_batches<W: Write>(
+        &mut self,
+        batches: mpsc::Receiver<Batch>,
+        recycle: mpsc::Sender<Batch>,
+        writer: &mut StreamWriter<W>,
+        total: Option<u64>,
+        progress: Progress,
+    ) -> Result<()> {
+        let encoders = self.encoders();
+        let mut outputs: Vec<Vec<u8>> = Vec::new();
+        let mut frame_number = 0u64;
+        for batch in batches {
+            frame_number += self.encode_cpu_batch(&encoders, &batch, frame_number, &mut outputs, writer)?;
+            let _ = recycle.send(batch);
+            progress(writer.samples_written(), total);
+        }
+        Ok(())
+    }
+
+    /// One encoder per pool thread keeps windows and scratch buffers for the whole run.
+    fn encoders(&self) -> Vec<Mutex<FrameEncoder>> {
+        (0..self.pool.current_num_threads())
+            .map(|_| Mutex::new(FrameEncoder::new(self.cfg.clone(), self.kernels)))
+            .collect()
+    }
+
+    /// Encodes one batch entirely on the CPU threads and writes it; returns its frame count.
+    fn encode_cpu_batch<W: Write>(
+        &mut self,
+        encoders: &[Mutex<FrameEncoder>],
+        batch: &Batch,
+        first_frame: u64,
+        outputs: &mut Vec<Vec<u8>>,
+        writer: &mut StreamWriter<W>,
+    ) -> Result<u64> {
+        let bs = self.cfg.block_size;
+        let frame_format = self.frame_format();
+        let got = batch.samples;
+        let frames = got.div_ceil(bs);
+        outputs.resize_with(frames.max(outputs.len()), Vec::new);
+        let channels = &batch.channels;
+        let stream = self.stream_format();
+        let verify = self.verify;
+        self.pool.install(|| {
+            outputs[..frames].par_iter_mut().enumerate().try_for_each(|(i, out)| {
+                let thread = rayon::current_thread_index().expect("inside the pool");
+                let mut enc = encoders[thread].lock().expect("encoder lock");
+                let s = i * bs;
+                let e = (s + bs).min(got);
+                let slices: Vec<&[i32]> = channels.iter().map(|c| &c[s..e]).collect();
+                out.clear();
+                enc.encode(&slices, frame_format, first_frame + i as u64, out);
+                if verify { verify_frame(out, &slices, stream, first_frame + i as u64) } else { Ok(()) }
+            })
+        })?;
+        for (i, out) in outputs[..frames].iter().enumerate() {
+            let len = (got - i * bs).min(bs);
+            writer.write_frame(out, len as u32)?;
+        }
+        self.usage.cpu_frames += frames as u64;
+        Ok(frames as u64)
+    }
+
+    /// GPU path: the CPU threads analyse batch k+1 and finish batch k-1 while a GPU thread evaluates every
+    /// candidate of batch k in one submission. With a pending GPU (adaptive mode) batches go to the CPU path
+    /// until the device is ready, and afterwards to whichever path measures faster.
+    #[cfg(feature = "gpu")]
+    fn encode_batches_gpu<W: Write>(
+        &mut self,
+        source: GpuSource,
+        batches: mpsc::Receiver<Batch>,
+        recycle: mpsc::Sender<Batch>,
+        writer: &mut StreamWriter<W>,
+        total: Option<u64>,
+        progress: Progress,
+    ) -> Result<()> {
+        let limits = flac_gpu::PartitionLimits {
+            min_order: self.cfg.min_partition_order,
+            max_order: self.cfg.max_partition_order,
+            exact_all: self.cfg.exact_partition_search,
+        };
+        let encoders = self.encoders();
+        let mut policy = Policy::new(matches!(source, GpuSource::Lazy(_)));
+        let mut timing = PhaseTiming::default();
+        let mut source = Some(source);
+        let total_frames = total.map(|t| t.div_ceil(self.cfg.block_size as u64));
+        std::thread::scope(|scope| {
+            let (to_gpu, gpu_input) = mpsc::sync_channel::<GpuWork>(1);
+            let (gpu_output, from_gpu) = mpsc::channel::<GpuWork>();
+            let (ready_tx, ready_rx) = mpsc::channel::<Option<String>>();
+            let mut worker = Some((gpu_input, gpu_output, ready_tx));
+            // Opens the device (unless given) and evaluates work sets until the input channel closes.
+            let mut start_gpu = |source: GpuSource| {
+                let (gpu_input, gpu_output, ready_tx) = worker.take().expect("GPU thread starts once");
+                scope.spawn(move || {
+                    let gpu = match source {
+                        GpuSource::Ready(gpu) => Some(gpu),
+                        GpuSource::Lazy(device) => open_auto_gpu(device),
+                    };
+                    let _ = ready_tx.send(gpu.as_ref().map(|g| format!("{}: {}", g.device().backend, g.device().name)));
+                    let Some(mut gpu) = gpu else {
+                        return;
+                    };
+                    for mut work in gpu_input {
+                        let start = Instant::now();
+                        if let Err(e) = gpu.evaluate(&work.samples, &work.jobs, limits, &mut work.results) {
+                            work.error = Some(e.0);
+                        }
+                        work.gpu_time = start.elapsed();
+                        if gpu_output.send(work).is_err() {
+                            break;
+                        }
+                    }
+                });
+            };
+            if !policy.adaptive {
+                // A fixed GPU is open already; wait for the thread to report it.
+                start_gpu(source.take().unwrap());
+                policy.gpu_ready(ready_rx.recv().ok().flatten());
+            }
+
+            let mut spare = vec![GpuWork::default(), GpuWork::default()];
+            let mut in_flight = 0usize;
+            let mut frame_number = 0u64;
+            let mut outputs: Vec<Vec<u8>> = Vec::new();
+            let mut frames_done = 0u64;
+            for batch in batches {
+                if source.is_some() && policy.should_start_gpu(frames_done, total_frames) {
+                    start_gpu(source.take().unwrap());
+                }
+                let batch_frames = batch.samples.div_ceil(self.cfg.block_size) as u64;
+                if source.is_none() && policy.waiting_for_gpu() {
+                    // A long CPU batch would outlast the GPU start-up: wait for the device instead.
+                    let ready = if policy.projected_cpu_seconds(batch_frames) >= AUTO_GPU_MIN_SECONDS {
+                        ready_rx.recv().ok()
+                    } else {
+                        ready_rx.try_recv().ok()
+                    };
+                    if let Some(ready) = ready {
+                        policy.gpu_ready(ready);
+                    }
+                }
+                frames_done += batch_frames;
+                let step = Instant::now();
+                let frames = batch.samples.div_ceil(self.cfg.block_size) as u64;
+                if policy.use_gpu() {
+                    let mut work = spare.pop().expect("a work set is free");
+                    let t0 = Instant::now();
+                    self.analyze_batch(&encoders, &batch, frame_number, &mut work);
+                    let _ = recycle.send(batch);
+                    let t1 = Instant::now();
+                    work.gather()?;
+                    timing.phases[0] += t1 - t0;
+                    timing.phases[1] += t1.elapsed();
+                    frame_number += work.frames as u64;
+                    to_gpu.send(work).map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
+                    in_flight += 1;
+                    if in_flight == 2 {
+                        let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
+                        in_flight -= 1;
+                        self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing)?;
+                        progress(writer.samples_written(), total);
+                        spare.push(done);
+                    }
+                    policy.record_gpu(frames, step.elapsed());
+                } else {
+                    // Earlier GPU batches go first; their completion still counts as GPU time.
+                    let drain = Instant::now();
+                    while in_flight > 0 {
+                        let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
+                        in_flight -= 1;
+                        self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing)?;
+                        spare.push(done);
+                    }
+                    policy.record_gpu(0, drain.elapsed());
+                    let start = Instant::now();
+                    frame_number += self.encode_cpu_batch(&encoders, &batch, frame_number, &mut outputs, writer)?;
+                    let _ = recycle.send(batch);
+                    progress(writer.samples_written(), total);
+                    policy.record_cpu(frames, start.elapsed());
+                }
+            }
+            drop(to_gpu);
+            for _ in 0..in_flight {
+                let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
+                self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing)?;
+                progress(writer.samples_written(), total);
+            }
+            Ok::<(), Error>(())
+        })?;
+        timing.report();
+        policy.report();
+        self.usage.gpu_name = policy.gpu_name.take();
+        self.usage.gpu_frames = timing.frames;
+        Ok(())
+    }
+
+    /// Lists the candidates of every frame of `batch` into `work.plans` (CPU threads).
+    #[cfg(feature = "gpu")]
+    fn analyze_batch(&self, encoders: &[Mutex<FrameEncoder>], batch: &Batch, first_frame: u64, work: &mut GpuWork) {
+        let bs = self.cfg.block_size;
+        let got = batch.samples;
+        let frames = got.div_ceil(bs);
+        let frame_format = self.frame_format();
+        work.frames = frames;
+        work.samples_in_batch = got;
+        work.first_frame = first_frame;
+        if self.verify {
+            work.input.clone_from(&batch.channels);
+        }
+        work.plans.resize_with(frames.max(work.plans.len()), FramePlan::default);
+        let channels = &batch.channels;
+        self.pool.install(|| {
+            work.plans[..frames].par_iter_mut().enumerate().for_each(|(i, plan)| {
+                let thread = rayon::current_thread_index().expect("inside the pool");
+                let mut enc = encoders[thread].lock().expect("encoder lock");
+                let s = i * bs;
+                let e = (s + bs).min(got);
+                let slices: Vec<&[i32]> = channels.iter().map(|c| &c[s..e]).collect();
+                enc.analyze(&slices, frame_format, plan);
+            });
+        });
+    }
+
+    /// Selects and writes the frames of an evaluated batch (CPU threads, then in order to `writer`).
+    #[cfg(feature = "gpu")]
+    fn finish_batch<W: Write>(
+        &self,
+        encoders: &[Mutex<FrameEncoder>],
+        work: &GpuWork,
+        outputs: &mut Vec<Vec<u8>>,
+        writer: &mut StreamWriter<W>,
+        timing: &mut PhaseTiming,
+    ) -> Result<()> {
+        if let Some(e) = &work.error {
+            return Err(Error::Gpu(e.clone()));
+        }
+        let t0 = Instant::now();
+        let bs = self.cfg.block_size;
+        let frame_format = self.frame_format();
+        let frames = work.frames;
+        let stream = self.stream_format();
+        let verify = self.verify;
+        outputs.resize_with(frames.max(outputs.len()), Vec::new);
+        self.pool.install(|| {
+            outputs[..frames].par_iter_mut().enumerate().try_for_each(|(i, out)| {
+                let thread = rayon::current_thread_index().expect("inside the pool");
+                let mut enc = encoders[thread].lock().expect("encoder lock");
+                let costs: Vec<Option<u64>> = work.results[work.starts[i]..work.starts[i + 1]]
+                    .iter()
+                    .map(|&r| (r != flac_gpu::NOT_ENCODABLE).then_some(r))
+                    .collect();
+                out.clear();
+                let number = work.first_frame + i as u64;
+                enc.finish(&work.plans[i], &costs, frame_format, number, out);
+                if !verify {
+                    return Ok(());
+                }
+                let s = i * bs;
+                let e = (s + bs).min(work.samples_in_batch);
+                let slices: Vec<&[i32]> = work.input.iter().map(|c| &c[s..e]).collect();
+                verify_frame(out, &slices, stream, number)
+            })
+        })?;
+        let t1 = Instant::now();
+        for (i, out) in outputs[..frames].iter().enumerate() {
+            let len = (work.samples_in_batch - i * bs).min(bs);
+            writer.write_frame(out, len as u32)?;
+        }
+        timing.phases[2] += work.gpu_time;
+        timing.phases[3] += t1 - t0;
+        timing.phases[4] += t1.elapsed();
+        timing.jobs += work.jobs.len();
+        timing.batches += 1;
+        timing.frames += frames as u64;
+        Ok(())
+    }
+
+    fn stream_format(&self) -> flac_core::decode::StreamFormat {
+        flac_core::decode::StreamFormat {
+            sample_rate: self.format.sample_rate,
+            channels: self.format.channels,
+            bits_per_sample: self.format.bits_per_sample,
+        }
+    }
+
+    fn frame_format(&self) -> FrameFormat {
+        FrameFormat { sample_rate: self.format.sample_rate, bits_per_sample: self.format.bits_per_sample }
+    }
+}
+
+/// One batch on its way through the GPU path: frame plans, the flattened candidates and their sizes.
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+struct GpuWork {
+    plans: Vec<FramePlan>,
+    frames: usize,
+    samples_in_batch: usize,
+    first_frame: u64,
+    /// Signals of all candidates, concatenated.
+    samples: Vec<i32>,
+    jobs: Vec<flac_gpu::EvalJob>,
+    /// `jobs[starts[i]..starts[i + 1]]` belong to frame `i`.
+    starts: Vec<usize>,
+    results: Vec<u64>,
+    /// Input channels of the batch, kept only for `--verify`.
+    input: Vec<Vec<i32>>,
+    error: Option<String>,
+    gpu_time: Duration,
+}
+
+#[cfg(feature = "gpu")]
+impl GpuWork {
+    /// Flattens the candidates of all plans into `samples`, `jobs` and `starts`, in `FrameEncoder::finish` order.
+    fn gather(&mut self) -> Result<()> {
+        self.samples.clear();
+        self.jobs.clear();
+        self.starts.clear();
+        self.error = None;
+        for plan in &self.plans[..self.frames] {
+            self.starts.push(self.jobs.len());
+            for &slot in &plan.active {
+                let signal = &plan.slots[slot];
+                if signal.candidates.is_empty() {
+                    continue;
+                }
+                let offset = u32::try_from(self.samples.len()).map_err(|_| Error::Gpu("batch too large".into()))?;
+                self.samples.extend_from_slice(&signal.samples);
+                let peak = flac_gpu::peak(&signal.samples);
+                let n = signal.samples.len() as u32;
+                for c in &signal.candidates {
+                    let (coefs, shift) = c.predictor();
+                    self.jobs.push(flac_gpu::EvalJob::new(offset, n, peak, c.kind.order() as u32, shift, coefs));
+                }
+            }
+        }
+        self.starts.push(self.jobs.len());
+        Ok(())
+    }
+}
+
+/// Per-phase wall time of the GPU path, printed when `FLACGPU_TIMING` is set.
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+struct PhaseTiming {
+    phases: [Duration; 5],
+    jobs: usize,
+    batches: usize,
+    frames: u64,
+}
+
+#[cfg(feature = "gpu")]
+impl PhaseTiming {
+    const NAMES: [&str; 5] = ["analyze", "gather", "gpu (overlapped)", "finish", "write"];
+
+    fn report(&self) {
+        if std::env::var_os("FLACGPU_TIMING").is_none() {
+            return;
+        }
+        let parts: Vec<String> =
+            Self::NAMES.iter().zip(&self.phases).map(|(n, d)| format!("{n} {:.3} s", d.as_secs_f64())).collect();
+        eprintln!("timing: {} | {} batches, {} candidates", parts.join(", "), self.batches, self.jobs);
+    }
+}
+
+/// The GPU evaluator: open already (fixed backend) or opened on demand (adaptive, OpenCL device index).
+#[cfg(feature = "gpu")]
+enum GpuSource {
+    Ready(Box<dyn flac_gpu::Evaluator>),
+    Lazy(Option<usize>),
+}
+
+/// Projected remaining CPU time from which `auto` starts the GPU; below it OpenCL's start-up (about 0.2 s of
+/// driver loading, which can also delay process exit) does not pay off.
+#[cfg(feature = "gpu")]
+const AUTO_GPU_MIN_SECONDS: f64 = 0.5;
+
+/// Batches between re-measurements of the path currently not in use.
+#[cfg(feature = "gpu")]
+const PROBE_INTERVAL: u32 = 16;
+/// Consecutive GPU batches per measurement (the first one only fills the pipeline).
+#[cfg(feature = "gpu")]
+const GPU_PROBE_BATCHES: u32 = 2;
+/// Weight of older measurements in the running time-per-frame estimates.
+#[cfg(feature = "gpu")]
+const DECAY: f64 = 0.7;
+
+/// Chooses the path per batch. Both paths produce identical frames, so switching never changes the output.
+#[cfg(feature = "gpu")]
+struct Policy {
+    adaptive: bool,
+    /// None until the GPU thread reports; Some(None) if no GPU could be opened.
+    gpu: Option<Option<()>>,
+    gpu_name: Option<String>,
+    /// Decaying sums of seconds and frames per path.
+    cpu: (f64, f64),
+    gpu_rate: (f64, f64),
+    gpu_batches: u32,
+    since_probe: u32,
+    probing_gpu: u32,
+    cpu_batches_total: u32,
+    gpu_batches_total: u32,
+}
+
+#[cfg(feature = "gpu")]
+impl Policy {
+    fn new(adaptive: bool) -> Self {
+        Self {
+            adaptive,
+            gpu: None,
+            gpu_name: None,
+            cpu: (0.0, 0.0),
+            gpu_rate: (0.0, 0.0),
+            gpu_batches: 0,
+            since_probe: 0,
+            probing_gpu: 0,
+            cpu_batches_total: 0,
+            gpu_batches_total: 0,
+        }
+    }
+
+    fn waiting_for_gpu(&self) -> bool {
+        self.gpu.is_none()
+    }
+
+    /// CPU time the given number of frames is expected to take (0 without a measurement).
+    fn projected_cpu_seconds(&self, frames: u64) -> f64 {
+        if self.cpu.1 == 0.0 { 0.0 } else { frames as f64 * self.cpu.0 / self.cpu.1 }
+    }
+
+    /// Adaptive mode: start the GPU once a CPU measurement projects enough remaining work.
+    fn should_start_gpu(&self, frames_done: u64, total_frames: Option<u64>) -> bool {
+        if self.cpu.1 == 0.0 {
+            return false;
+        }
+        match total_frames {
+            None => true,
+            Some(total) => {
+                let remaining = total.saturating_sub(frames_done) as f64;
+                remaining * self.cpu.0 / self.cpu.1 >= AUTO_GPU_MIN_SECONDS
+            }
+        }
+    }
+
+    fn gpu_ready(&mut self, name: Option<String>) {
+        self.gpu = Some(name.as_ref().map(|_| ()));
+        self.gpu_name = name;
+        self.probing_gpu = GPU_PROBE_BATCHES;
+    }
+
+    fn use_gpu(&mut self) -> bool {
+        let available = matches!(self.gpu, Some(Some(())));
+        let choice = if !self.adaptive {
+            available
+        } else if !available {
+            false
+        } else if self.probing_gpu > 0 {
+            self.probing_gpu -= 1;
+            true
+        } else if self.cpu.1 == 0.0 {
+            false
+        } else {
+            let gpu_faster = self.gpu_rate.0 / self.gpu_rate.1.max(1.0) < self.cpu.0 / self.cpu.1;
+            self.since_probe += 1;
+            if self.since_probe >= PROBE_INTERVAL {
+                self.since_probe = 0;
+                if gpu_faster {
+                    !gpu_faster
+                } else {
+                    self.probing_gpu = GPU_PROBE_BATCHES - 1;
+                    true
+                }
+            } else {
+                gpu_faster
+            }
+        };
+        if choice {
+            self.gpu_batches_total += 1;
+        } else {
+            self.cpu_batches_total += 1;
+        }
+        choice
+    }
+
+    fn record_cpu(&mut self, frames: u64, time: Duration) {
+        self.cpu = (self.cpu.0 * DECAY + time.as_secs_f64(), self.cpu.1 * DECAY + frames as f64);
+    }
+
+    fn record_gpu(&mut self, frames: u64, time: Duration) {
+        if frames == 0 {
+            self.gpu_rate.0 += time.as_secs_f64();
+        } else {
+            self.gpu_batches += 1;
+            self.gpu_rate = (self.gpu_rate.0 * DECAY + time.as_secs_f64(), self.gpu_rate.1 * DECAY + frames as f64);
+        }
+    }
+
+    fn report(&self) {
+        if std::env::var_os("FLACGPU_TIMING").is_none() || !self.adaptive {
+            return;
+        }
+        let per = |(t, f): (f64, f64)| if f > 0.0 { format!("{:.3} ms/frame", t / f * 1e3) } else { "-".into() };
+        eprintln!(
+            "adaptive: {} CPU batches ({}), {} GPU batches ({}), GPU {}",
+            self.cpu_batches_total,
+            per(self.cpu),
+            self.gpu_batches_total,
+            per(self.gpu_rate),
+            self.gpu_name.as_deref().unwrap_or("unavailable")
+        );
+    }
+}

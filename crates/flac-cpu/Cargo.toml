@@ -1,0 +1,18 @@
+[package]
+name = "flac-cpu"
+description = "CPU execution of the FLAC encoder kernels with runtime SIMD dispatch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flac-core.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+flac-io.workspace = true
+
+[[bench]]
+name = "encode"
+harness = false

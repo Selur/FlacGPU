@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-2.1-or-later"
+rust-version = "1.85"
+
+[workspace.dependencies]
+flac-core = { path = "crates/flac-core" }
+flac-cpu = { path = "crates/flac-cpu" }
+flac-gpu = { path = "crates/flac-gpu", default-features = false }
+flac-io = { path = "crates/flac-io" }
+flac-runtime = { path = "crates/flac-runtime", default-features = false }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+md-5 = "0.10"
+rayon = "1"
+thiserror = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Tests encode real audio; unoptimized builds make them needlessly slow.
+[profile.test]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3
