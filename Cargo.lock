@@ -359,6 +359,7 @@ dependencies = [
 name = "flac-io"
 version = "0.1.0"
 dependencies = [
+ "flac-core",
  "thiserror",
 ]
 

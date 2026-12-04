@@ -1,11 +1,12 @@
-//! PCM input: WAV (RIFF/RF64, WAVE_FORMAT_EXTENSIBLE) and raw interleaved PCM.
+//! PCM input: WAV (RIFF/RF64, WAVE_FORMAT_EXTENSIBLE), FLAC and raw interleaved PCM.
 
+pub mod flac;
 pub mod pcm;
 pub mod raw;
 pub mod readers;
 pub mod wav;
 
-pub use pcm::{PcmFormat, PcmSource};
+pub use pcm::{PcmFormat, PcmSource, SourceMetadata};
 pub use readers::{RawSpec, open_input};
 
 #[derive(Debug, thiserror::Error)]

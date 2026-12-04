@@ -284,3 +284,167 @@ fn roundtrip_gpu() {
         }
     }
 }
+
+fn flacgpu(args: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_flacgpu")).args(args).output().unwrap()
+}
+
+/// Smallest valid PNG (2x2 RGB) for a PICTURE block.
+fn tiny_png() -> Vec<u8> {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = out[start..].iter().fold(!0u32, |mut c, &b| {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+            c
+        });
+        out.extend_from_slice(&(!crc).to_be_bytes());
+    }
+    // zlib stream with one stored block holding two filtered rows of two RGB pixels.
+    let raw = [0u8, 255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0];
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    let mut idat = vec![0x78, 0x01, 1, raw.len() as u8, 0, !(raw.len() as u8), 0xFF];
+    idat.extend_from_slice(&raw);
+    idat.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut png, b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IDAT", &idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Reference-encoded FLAC (with tags and a picture) as input: samples, tags and blocks survive re-encoding.
+/// The tags are ASCII: `flac -T` converts from the locale's charset, which is ASCII in a plain ssh session.
+/// Non-ASCII tags are covered in `flac-io/tests/flac_input.rs`.
+#[test]
+fn roundtrip_flac_input() {
+    if !reference_available() {
+        return;
+    }
+    let dir = work_dir();
+    let png = dir.join("cover.png");
+    std::fs::write(&png, tiny_png()).unwrap();
+    for case in cases() {
+        let wav = dir.join(format!("{}-in.wav", case.name));
+        let src = dir.join(format!("{}-in.flac", case.name));
+        write_wav(&wav, case.rate, case.channels, case.container, case.bits, &case.samples);
+        let made = Command::new(reference_flac())
+            .current_dir(&dir)
+            .args(["-s", "-f", "-5", "-T", "ARTIST=Some Artist", "-T", "TITLE=Some Title"])
+            .arg("--picture=3|image/png|front||cover.png")
+            .arg("-o")
+            .arg(&src)
+            .arg(&wav)
+            .output()
+            .unwrap();
+        assert!(
+            made.status.success(),
+            "{}: reference encode failed: {}",
+            case.name,
+            String::from_utf8_lossy(&made.stderr)
+        );
+
+        for copy in [false, true] {
+            let out = dir.join(format!("{}-out{}.flac", case.name, if copy { "-tags" } else { "" }));
+            let mut args: Vec<&std::ffi::OsStr> = vec![src.as_os_str(), "-o".as_ref(), out.as_os_str()];
+            args.extend(["-f", "-q", "-8"].map(std::ffi::OsStr::new));
+            if copy {
+                args.push("--copy-tags".as_ref());
+            }
+            let run = flacgpu(&args);
+            assert!(run.status.success(), "{}: {}", case.name, String::from_utf8_lossy(&run.stderr));
+            let test = Command::new(reference_flac()).args(["-t", "-s", "-w"]).arg(&out).output().unwrap();
+            assert!(test.status.success(), "{}: flac -t failed: {}", case.name, String::from_utf8_lossy(&test.stderr));
+
+            let (fmt, samples) = read_all(&out);
+            assert_eq!((fmt.sample_rate, fmt.channels, fmt.bits_per_sample), (case.rate, case.channels, case.bits));
+            assert!(samples == case.samples, "{}: decoded samples differ", case.name);
+            let meta = flac_io::open_input(&out, None).unwrap().metadata().unwrap();
+            if copy {
+                assert_eq!(meta.comments, vec!["ARTIST=Some Artist".to_string(), "TITLE=Some Title".into()]);
+                assert_eq!(meta.blocks.len(), 1, "{}: picture block", case.name);
+                assert!(meta.blocks[0].payload.windows(9).any(|w| w == b"image/png"));
+            } else {
+                assert!(
+                    meta.comments.is_empty() && meta.blocks.is_empty(),
+                    "{}: tags copied without --copy-tags",
+                    case.name
+                );
+            }
+            let _ = std::fs::remove_file(&out);
+        }
+        let _ = std::fs::remove_file(&wav);
+        let _ = std::fs::remove_file(&src);
+    }
+    let _ = std::fs::remove_file(&png);
+}
+
+/// flacgpu reads its own output; no reference decoder needed.
+#[test]
+fn reencode_own_output() {
+    let dir = work_dir();
+    for case in cases() {
+        let wav = dir.join(format!("{}-self.wav", case.name));
+        let first = dir.join(format!("{}-self1.flac", case.name));
+        let second = dir.join(format!("{}-self2.flac", case.name));
+        write_wav(&wav, case.rate, case.channels, case.container, case.bits, &case.samples);
+        for (input, output, level) in [(&wav, &first, "-0"), (&first, &second, "-5")] {
+            let run = flacgpu(&[
+                input.as_os_str(),
+                "-o".as_ref(),
+                output.as_os_str(),
+                "-f".as_ref(),
+                "-q".as_ref(),
+                level.as_ref(),
+            ]);
+            assert!(run.status.success(), "{}: {}", case.name, String::from_utf8_lossy(&run.stderr));
+        }
+        let (_, samples) = read_all(&second);
+        assert!(samples == case.samples, "{}: decoded samples differ", case.name);
+        for p in [&wav, &first, &second] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+#[test]
+fn flac_input_needs_output_name() {
+    let run = flacgpu(&["does-not-matter.FLAC".as_ref()]);
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("needs -o"));
+}
+
+/// A stored MD5 that does not match the decoded PCM fails the encode (unless MD5 is off) and leaves no output.
+#[test]
+fn flac_input_md5_mismatch() {
+    let dir = work_dir();
+    let case = &cases()[0];
+    let wav = dir.join("md5-in.wav");
+    let src = dir.join("md5-in.flac");
+    let out = dir.join("md5-out.flac");
+    write_wav(&wav, case.rate, case.channels, case.container, case.bits, &case.samples);
+    let run = flacgpu(&[wav.as_os_str(), "-o".as_ref(), src.as_os_str(), "-f".as_ref(), "-q".as_ref()]);
+    assert!(run.status.success());
+    let mut bytes = std::fs::read(&src).unwrap();
+    // STREAMINFO payload starts at byte 8; the MD5 is its last 16 bytes.
+    bytes[8 + 33] ^= 1;
+    std::fs::write(&src, &bytes).unwrap();
+    let _ = std::fs::remove_file(&out);
+    let run = flacgpu(&[src.as_os_str(), "-o".as_ref(), out.as_os_str(), "-q".as_ref()]);
+    assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("MD5"));
+    assert!(!out.exists(), "failed encode left an output file");
+    let run = flacgpu(&[src.as_os_str(), "-o".as_ref(), out.as_os_str(), "-q".as_ref(), "--no-md5".as_ref()]);
+    assert!(run.status.success());
+    for p in [&wav, &src, &out] {
+        let _ = std::fs::remove_file(p);
+    }
+}

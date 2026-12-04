@@ -28,6 +28,8 @@ pub struct EncodeOptions {
     /// Decode every frame after encoding and compare it with the input.
     pub verify: bool,
     pub seek_table: bool,
+    /// Copy tags, pictures, cue sheet and application blocks from the input (FLAC input only).
+    pub copy_tags: bool,
     /// None uses all logical CPUs.
     pub threads: Option<usize>,
     pub backend: Backend,
@@ -46,6 +48,7 @@ impl Default for EncodeOptions {
             md5: true,
             verify: false,
             seek_table: true,
+            copy_tags: false,
             threads: None,
             backend: Backend::Auto,
             gpu_device: None,

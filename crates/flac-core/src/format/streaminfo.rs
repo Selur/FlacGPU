@@ -38,6 +38,24 @@ impl StreamInfo {
         }
     }
 
+    /// Parses a 34-byte payload; None if it is too short.
+    pub fn parse(payload: &[u8]) -> Option<StreamInfo> {
+        let b: &[u8; STREAMINFO_LEN] = payload.get(..STREAMINFO_LEN)?.try_into().ok()?;
+        let be = |r: std::ops::Range<usize>| b[r].iter().fold(0u64, |v, &x| (v << 8) | x as u64);
+        let packed = be(10..18);
+        Some(StreamInfo {
+            min_block_size: be(0..2) as u16,
+            max_block_size: be(2..4) as u16,
+            min_frame_size: be(4..7) as u32,
+            max_frame_size: be(7..10) as u32,
+            sample_rate: (packed >> 44) as u32,
+            channels: ((packed >> 41) & 7) as u32 + 1,
+            bits_per_sample: ((packed >> 36) & 31) as u32 + 1,
+            total_samples: packed & ((1u64 << 36) - 1),
+            md5: b[18..34].try_into().unwrap(),
+        })
+    }
+
     pub fn payload_bytes(&self) -> Vec<u8> {
         let mut w = BitWriter::new();
         self.write_payload(&mut w);

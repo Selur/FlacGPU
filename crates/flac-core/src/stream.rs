@@ -2,7 +2,9 @@
 
 use std::io::{Seek, SeekFrom, Write};
 
-use crate::format::metadata::{BlockType, SeekPoint, seek_table_payload, vorbis_comment_payload, write_block};
+use crate::format::metadata::{
+    BlockType, RawBlock, SeekPoint, seek_table_payload, vorbis_comment_payload, write_block,
+};
 use crate::format::streaminfo::StreamInfo;
 
 /// Parameters fixed before the first frame is written.
@@ -19,6 +21,8 @@ pub struct StreamParams {
     pub padding: u32,
     pub vendor: String,
     pub comments: Vec<String>,
+    /// Written after VORBIS_COMMENT in this order (pictures, cue sheet, application blocks).
+    pub extra_blocks: Vec<RawBlock>,
 }
 
 /// Writes a FLAC stream; frames must arrive in order.
@@ -62,7 +66,11 @@ impl<W: Write> StreamWriter<W> {
             write_block(&mut header, BlockType::SeekTable, false, &seek_table_payload(&placeholders));
         }
         let vorbis = vorbis_comment_payload(&p.vendor, &p.comments);
-        write_block(&mut header, BlockType::VorbisComment, p.padding == 0, &vorbis);
+        write_block(&mut header, BlockType::VorbisComment, p.padding == 0 && p.extra_blocks.is_empty(), &vorbis);
+        for (i, block) in p.extra_blocks.iter().enumerate() {
+            let last = p.padding == 0 && i + 1 == p.extra_blocks.len();
+            write_block(&mut header, block.kind, last, &block.payload);
+        }
         if p.padding > 0 {
             write_block(&mut header, BlockType::Padding, true, &vec![0u8; p.padding as usize]);
         }

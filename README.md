@@ -15,15 +15,19 @@ flacgpu input.wav                     # writes input.flac, level 8
 flacgpu input.wav -o out.flac -5      # compression levels -0 .. -11 (9..11 need --lax at <= 48 kHz)
 flacgpu - -o out.flac < input.wav     # stdin
 flacgpu input.wav -o - > out.flac     # stdout (no seek table, MD5 left empty)
+flacgpu in.flac -o out.flac --copy-tags  # re-encode FLAC, keeping tags, pictures and cue sheet
 flacgpu --raw --raw-rate 44100 --raw-channels 2 --raw-bits 16 input.pcm -o out.flac
 flacgpu input.wav --backend opencl    # always evaluate on the GPU (auto picks CPU or GPU per batch by measurement)
 flacgpu --list-devices                # CPU features, kernels, GPU devices
 flacgpu --show-config -8              # effective encoder settings
 ```
 
-Options: `-V/--verify` (decode every frame and compare), `-b/--block-size`, `--max-lpc-order`, `-p/--padding`, `--lax`, `--no-md5`, `--no-seektable`, `-f/--force`, `-q/--quiet`, `--threads`, `--backend auto|cpu|opencl|metal|cuda`, `--gpu-device`, `--cpu-optimization auto|scalar|portable|sse41|avx|avx2|avx512`.
+Options: `-V/--verify` (decode every frame and compare), `-b/--block-size`, `--max-lpc-order`, `-p/--padding`, `--lax`, `--no-md5`, `--no-seektable`, `--copy-tags` (FLAC input), `-f/--force`, `-q/--quiet`, `--version`, `--threads`, `--backend auto|cpu|opencl|metal|cuda`, `--gpu-device`, `--cpu-optimization auto|scalar|portable|sse41|avx|avx2|avx512`.
 
-Input: WAV/RF64 (PCM or WAVE_FORMAT_EXTENSIBLE), 4–24 bits, 1–8 channels.
+Input: WAV/RF64 (PCM or WAVE_FORMAT_EXTENSIBLE) or FLAC (an ID3v2 tag in front is skipped), 4–24 bits, 1–8 channels.
+FLAC input needs `-o`. Its stored MD5 is checked against the decoded audio unless `--no-md5` is given. Without
+`--copy-tags` only the channel mask is carried over; with it, Vorbis comments and PICTURE, CUESHEET and APPLICATION
+blocks are copied (vendor string, seek table and padding are written anew).
 
 ## Requirements and backends
 
@@ -57,7 +61,7 @@ python tools/package.py       # dist/flacgpu-<version>-<target>.zip (add --no-de
 | `crates/flac-core` | FLAC format, bitstream, scalar reference encoder, stream writer |
 | `crates/flac-cpu` | CPU feature detection and kernel dispatch |
 | `crates/flac-gpu` | GPU backends |
-| `crates/flac-io` | PCM input |
+| `crates/flac-io` | PCM input (WAV, FLAC, raw) |
 | `crates/flac-runtime` | Configuration, backend selection, parallel pipeline |
 | `app` | `flacgpu` command line |
 

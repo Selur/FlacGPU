@@ -11,7 +11,7 @@ Rust stable mit MSVC-Host unter Windows; `rust-toolchain.toml` verlangt `stable`
 | `flac-core` | Format (`format/`), Bitwriter und CRC (`bitstream/`), skalare Encoder-Suche (`encoding/`), Stream-Ausgabe (`stream.rs`). Keine Abhängigkeit auf rayon, GPU, CLI. |
 | `flac-cpu` | `portable.rs` (autovektorisierbare Kernel), `variants.rs` (Portable/SSE4.1/AVX/AVX2/AVX-512 per `#[target_feature]`), `dispatch.rs` (Feature-Erkennung, Auswahl); `benches/encode.rs`, `tests/kernels.rs` |
 | `flac-gpu` | Backend-Typen, `EvalJob`; Feature `opencl`: `opencl.rs` (Geräte, Puffer, Launches) und `kernels/opencl/evaluate.cl`; `tests/opencl_exact.rs` |
-| `flac-io` | WAV/RF64/WAVE_FORMAT_EXTENSIBLE, Raw-PCM, `PcmSource` |
+| `flac-io` | WAV/RF64/WAVE_FORMAT_EXTENSIBLE, FLAC (Decoder aus `flac-core`), Raw-PCM, `PcmSource` |
 | `flac-runtime` | Optionen → `EncoderConfig`, Backend- und Kernel-Auflösung, Batch-Pipeline (Lese-Thread mit MD5, rayon-Pool), `--list-devices`-Bericht |
 | `app` (`flacgpu`) | clap-CLI; `-0`…`-11` werden vor clap zu `--level N` umgeschrieben |
 
@@ -45,6 +45,8 @@ cargo test --workspace
 
 - `flac-core` `decode_tests`: Zufallsrahmen kodieren und mit dem eigenen Decoder vergleichen; beschädigte Rahmen müssen als Fehler enden.
 - `flac-io/tests/robustness.rs`: mutierte und zufällige WAV-Köpfe, nie Panik, Größengrenze für Kopf-Chunks.
+- `flac-io/tests/flac_input.rs`: FLAC-Ströme aus dem `flac-core`-Encoder (1–8 Kanäle, 8–24 Bit, mit/ohne Längenangabe) dekodieren bei jeder Lesegröße exakt; Metadaten, MD5-Angabe, ID3v2-Vorspann, 32 Bit abgelehnt, Kürzung als Fehler, 3000 Mutationen ohne Panik.
+- In `app/tests/roundtrip.rs`: `roundtrip_flac_input` (Referenz-`flac` mit Tags und Bild als Eingabe, mit/ohne `--copy-tags`), `reencode_own_output`, `flac_input_needs_output_name`, `flac_input_md5_mismatch` (falsche MD5 bricht ab, keine Ausgabedatei; mit `--no-md5` geht es).
 - `tools/third_party.py` (Drittlizenzen), `tools/package.py` (Zip in `dist/`, gitignored), `tools/perfcheck.py` (Leistungsgrenzen, Basis maschinenbezogen in `FLACGPU_PERF_BASELINE`).
 - CI-Entsprechung lokal: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, dasselbe mit `-p flacgpu --no-default-features` und `--features flacgpu/metal --target aarch64-apple-darwin --lib --bins`, `cargo test --workspace --release`.
 

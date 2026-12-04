@@ -1,10 +1,11 @@
 [package]
 name = "flac-io"
-description = "PCM input readers (WAV, RF64, raw) for the FLAC encoder"
+description = "PCM input readers (WAV, RF64, FLAC, raw) for the FLAC encoder"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+flac-core.workspace = true
 thiserror.workspace = true

@@ -1,5 +1,7 @@
 //! Canonical PCM description and sample conversion.
 
+use flac_core::format::metadata::RawBlock;
+
 use crate::{IoError, Result};
 
 /// Smallest and largest supported sample width.
@@ -40,13 +42,32 @@ impl PcmFormat {
     }
 }
 
+/// Metadata a source hands on to the output when tags are copied.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceMetadata {
+    /// `KEY=value` entries, without the vendor string.
+    pub comments: Vec<String>,
+    /// Blocks copied unchanged, in input order.
+    pub blocks: Vec<RawBlock>,
+}
+
 /// Source of interleaved integer PCM.
 pub trait PcmSource: Send {
     fn format(&self) -> PcmFormat;
     /// Samples per channel, if the container states it.
     fn total_samples(&self) -> Option<u64>;
     /// Appends up to `max_frames` interleaved sample frames to `out`; returns the count, 0 at the end.
+    /// Fills `out` with exactly `max_frames` interleaved sample frames unless the input ends first; returns the
+    /// count, 0 at the end.
     fn read(&mut self, out: &mut Vec<i32>, max_frames: usize) -> Result<usize>;
+    /// Tags and other metadata blocks of the input; empty for inputs without any.
+    fn metadata(&self) -> Result<SourceMetadata> {
+        Ok(SourceMetadata::default())
+    }
+    /// MD5 of the PCM as the input states it, if it does.
+    fn expected_md5(&self) -> Option<[u8; 16]> {
+        None
+    }
 }
 
 /// Little-endian integer container layout of stored samples.

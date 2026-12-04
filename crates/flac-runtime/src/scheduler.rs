@@ -79,6 +79,13 @@ pub fn encode(
     if format.channel_mask != 0 && format.channel_mask != default_channel_mask(format.channels) {
         comments.push(format!("WAVEFORMATEXTENSIBLE_CHANNEL_MASK={:#06x}", format.channel_mask));
     }
+    let mut extra_blocks = Vec::new();
+    if opts.copy_tags {
+        let metadata = source.metadata()?;
+        comments.extend(metadata.comments);
+        extra_blocks = metadata.blocks;
+    }
+    let expected_md5 = source.expected_md5();
     let params = StreamParams {
         sample_rate: format.sample_rate,
         channels: format.channels,
@@ -89,6 +96,7 @@ pub fn encode(
         padding: opts.padding,
         vendor: format!("FlacGPU {}", env!("CARGO_PKG_VERSION")),
         comments,
+        extra_blocks,
     };
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.thread_count())
@@ -113,6 +121,7 @@ pub fn encode(
             pipeline.run(source.as_mut(), &mut writer, total, progress)?;
             let (s, b) = (writer.samples_written(), writer.bytes_written());
             writer.finish()?;
+            check_input_md5(pipeline.md5.take().map(|m| m.finalize().into()), expected_md5)?;
             (s, s.div_ceil(pipeline.cfg.block_size as u64), b)
         }
         Output::File { path, overwrite } => {
@@ -128,6 +137,7 @@ pub fn encode(
                 pipeline.run(source.as_mut(), &mut writer, total, progress)?;
                 let (s, b) = (writer.samples_written(), writer.bytes_written());
                 let md5 = pipeline.md5.take().map(|m| m.finalize().into());
+                check_input_md5(md5, expected_md5)?;
                 let (file, _) = writer.finish_seekable(md5)?;
                 file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
                 Ok((s, s.div_ceil(pipeline.cfg.block_size as u64), b))
@@ -226,6 +236,16 @@ impl Engine {
             let _ = opts;
             Engine::Cpu
         }
+    }
+}
+
+/// Compares the MD5 of the PCM read with the one the input states (FLAC input); skipped without either.
+fn check_input_md5(read: Option<[u8; 16]>, stated: Option<[u8; 16]>) -> Result<()> {
+    match (read, stated) {
+        (Some(read), Some(stated)) if read != stated => {
+            Err(Error::Input(flac_io::IoError::Format("decoded input does not match the MD5 stored in it".into())))
+        }
+        _ => Ok(()),
     }
 }
 

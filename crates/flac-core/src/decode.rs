@@ -32,6 +32,15 @@ impl<'a> BitReader<'a> {
         Self { data, pos: 0 }
     }
 
+    /// The 64 bits starting at the byte holding `pos`; bytes past the end read as zero.
+    fn word(&self) -> u64 {
+        let byte = self.pos / 8;
+        match self.data.get(byte..byte + 8) {
+            Some(b) => u64::from_be_bytes(b.try_into().unwrap()),
+            None => (0..8).fold(0u64, |w, i| (w << 8) | self.data.get(byte + i).copied().unwrap_or(0) as u64),
+        }
+    }
+
     fn read(&mut self, bits: u32) -> Result<u64, DecodeError> {
         if bits > 56 {
             let high = self.read(bits - 32)?;
@@ -43,12 +52,7 @@ impl<'a> BitReader<'a> {
         if self.pos + bits as usize > self.data.len() * 8 {
             return err("unexpected end of frame");
         }
-        let byte = self.pos / 8;
-        let mut word = 0u64;
-        for i in 0..8 {
-            word = (word << 8) | self.data.get(byte + i).copied().unwrap_or(0) as u64;
-        }
-        let v = (word << (self.pos % 8)) >> (64 - bits);
+        let v = (self.word() << (self.pos % 8)) >> (64 - bits);
         self.pos += bits as usize;
         Ok(v)
     }
@@ -62,11 +66,25 @@ impl<'a> BitReader<'a> {
     }
 
     fn read_unary(&mut self) -> Result<u64, DecodeError> {
+        let end = self.data.len() * 8;
         let mut zeros = 0u64;
-        while self.read(1)? == 0 {
-            zeros += 1;
+        loop {
+            if self.pos >= end {
+                return err("unexpected end of frame");
+            }
+            // At least 57 bits of the word are valid after the shift; zero bits past the end are caught above.
+            let bits = self.word() << (self.pos % 8);
+            let run = bits.leading_zeros().min(57);
+            if run < 57 {
+                if self.pos + run as usize >= end {
+                    return err("unexpected end of frame");
+                }
+                self.pos += run as usize + 1;
+                return Ok(zeros + run as u64);
+            }
+            zeros += 57;
+            self.pos += 57;
         }
-        Ok(zeros)
     }
 
     fn read_utf8(&mut self) -> Result<u64, DecodeError> {

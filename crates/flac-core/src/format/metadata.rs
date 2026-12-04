@@ -1,11 +1,21 @@
-//! Metadata block headers, SEEKTABLE, VORBIS_COMMENT and PADDING.
+//! Metadata block headers, SEEKTABLE, VORBIS_COMMENT, PADDING and blocks copied verbatim.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockType {
     StreamInfo = 0,
     Padding = 1,
+    Application = 2,
     SeekTable = 3,
     VorbisComment = 4,
+    CueSheet = 5,
+    Picture = 6,
+}
+
+/// A metadata block whose payload is copied unchanged from another stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawBlock {
+    pub kind: BlockType,
+    pub payload: Vec<u8>,
 }
 
 /// Bytes per seek point.
@@ -54,6 +64,31 @@ pub fn vorbis_comment_payload(vendor: &str, comments: &[String]) -> Vec<u8> {
         out.extend_from_slice(c.as_bytes());
     }
     out
+}
+
+/// Parses a VORBIS_COMMENT payload into the vendor string and the `KEY=value` entries.
+pub fn parse_vorbis_comment(payload: &[u8]) -> Option<(String, Vec<String>)> {
+    fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (head, tail) = rest.split_at_checked(n)?;
+        *rest = tail;
+        Some(head)
+    }
+    fn length(rest: &mut &[u8]) -> Option<usize> {
+        Some(u32::from_le_bytes(take(rest, 4)?.try_into().ok()?) as usize)
+    }
+    fn string(rest: &mut &[u8]) -> Option<String> {
+        let len = length(rest)?;
+        String::from_utf8(take(rest, len)?.to_vec()).ok()
+    }
+    let mut rest = payload;
+    let vendor = string(&mut rest)?;
+    let count = length(&mut rest)?;
+    // Each entry needs at least its 4-byte length, which bounds the allocation.
+    let mut comments = Vec::with_capacity(count.min(rest.len() / 4));
+    for _ in 0..count {
+        comments.push(string(&mut rest)?);
+    }
+    Some((vendor, comments))
 }
 
 /// Channel mask FLAC assumes for a channel count when no WAVEFORMATEXTENSIBLE_CHANNEL_MASK tag is present.

@@ -33,13 +33,22 @@ enum CpuOptArg {
 
 /// Native FLAC encoder with CPU and GPU backends.
 #[derive(Parser, Debug)]
-#[command(version, about, after_help = "Compression levels can also be given as -0 .. -11.")]
+#[command(
+    version,
+    about,
+    disable_version_flag = true,
+    after_help = "Compression levels can also be given as -0 .. -11."
+)]
 struct Cli {
-    /// Input WAV/RF64 file, or "-" for stdin.
+    /// Print version (long form only: -V is --verify, as in flac).
+    #[arg(long, action = clap::ArgAction::Version)]
+    version: Option<bool>,
+
+    /// Input WAV/RF64/FLAC file, or "-" for stdin.
     #[arg(required_unless_present_any = ["list_devices", "show_config"])]
     input: Option<PathBuf>,
 
-    /// Output FLAC file, or "-" for stdout (default: input with .flac extension).
+    /// Output FLAC file, or "-" for stdout (default: input with .flac extension; required for .flac input).
     #[arg(short, long)]
     output: Option<PathBuf>,
 
@@ -74,6 +83,10 @@ struct Cli {
     /// Omit the seek table.
     #[arg(long)]
     no_seektable: bool,
+
+    /// Copy tags, pictures, cue sheet and application blocks from FLAC input.
+    #[arg(long)]
+    copy_tags: bool,
 
     /// Replace an existing output file.
     #[arg(short, long)]
@@ -144,6 +157,7 @@ fn options(cli: &Cli) -> EncodeOptions {
         md5: !cli.no_md5,
         verify: cli.verify,
         seek_table: !cli.no_seektable,
+        copy_tags: cli.copy_tags,
         threads: cli.threads,
         backend: match cli.backend {
             BackendArg::Auto => Backend::Auto,
@@ -168,6 +182,9 @@ fn options(cli: &Cli) -> EncodeOptions {
 fn default_output(input: &std::path::Path) -> anyhow::Result<PathBuf> {
     if input.as_os_str() == "-" {
         bail!("reading from stdin needs -o");
+    }
+    if input.extension().is_some_and(|e| e.eq_ignore_ascii_case("flac")) {
+        bail!("FLAC input needs -o (the default output name is the input file)");
     }
     Ok(input.with_extension("flac"))
 }
