@@ -418,31 +418,48 @@ impl Pipeline {
         writer: &mut StreamWriter<W>,
     ) -> Result<u64> {
         let bs = self.cfg.block_size;
-        let frame_format = self.frame_format();
         let got = batch.samples;
         let frames = got.div_ceil(bs);
-        outputs.resize_with(frames.max(outputs.len()), Vec::new);
-        let channels = &batch.channels;
-        let stream = self.stream_format();
-        let verify = self.verify;
-        self.pool.install(|| {
-            outputs[..frames].par_iter_mut().enumerate().try_for_each(|(i, out)| {
-                let thread = rayon::current_thread_index().expect("inside the pool");
-                let mut enc = encoders[thread].lock().expect("encoder lock");
-                let s = i * bs;
-                let e = (s + bs).min(got);
-                let slices: Vec<&[i32]> = channels.iter().map(|c| &c[s..e]).collect();
-                out.clear();
-                enc.encode(&slices, frame_format, first_frame + i as u64, out);
-                if verify { verify_frame(out, &slices, stream, first_frame + i as u64) } else { Ok(()) }
-            })
-        })?;
+        self.encode_cpu_frames(encoders, batch, 0, frames, first_frame, outputs)?;
         for (i, out) in outputs[..frames].iter().enumerate() {
             let len = (got - i * bs).min(bs);
             writer.write_frame(out, len as u32)?;
         }
         self.usage.cpu_frames += frames as u64;
         Ok(frames as u64)
+    }
+
+    /// Encodes frames `from..from + count` of `batch` on the CPU threads into `outputs[..count]`; the first one
+    /// gets frame number `first_number`.
+    fn encode_cpu_frames(
+        &self,
+        encoders: &[Mutex<FrameEncoder>],
+        batch: &Batch,
+        from: usize,
+        count: usize,
+        first_number: u64,
+        outputs: &mut Vec<Vec<u8>>,
+    ) -> Result<()> {
+        let bs = self.cfg.block_size;
+        let frame_format = self.frame_format();
+        let got = batch.samples;
+        outputs.resize_with(count.max(outputs.len()), Vec::new);
+        let channels = &batch.channels;
+        let stream = self.stream_format();
+        let verify = self.verify;
+        self.pool.install(|| {
+            outputs[..count].par_iter_mut().enumerate().try_for_each(|(i, out)| {
+                let thread = rayon::current_thread_index().expect("inside the pool");
+                let mut enc = encoders[thread].lock().expect("encoder lock");
+                let s = (from + i) * bs;
+                let e = (s + bs).min(got);
+                let slices: Vec<&[i32]> = channels.iter().map(|c| &c[s..e]).collect();
+                out.clear();
+                let number = first_number + i as u64;
+                enc.encode(&slices, frame_format, number, out);
+                if verify { verify_frame(out, &slices, stream, number) } else { Ok(()) }
+            })
+        })
     }
 
     /// GPU path: the CPU threads analyse batch k+1 and finish batch k-1 while a GPU thread evaluates every
@@ -504,6 +521,9 @@ impl Pipeline {
             }
 
             let mut spare = vec![GpuWork::default(), GpuWork::default()];
+            // CPU-encoded tails of the GPU batches in flight, in batch order.
+            let mut tails = std::collections::VecDeque::<Tail>::new();
+            let mut spare_tails = Vec::<Tail>::new();
             let mut in_flight = 0usize;
             let mut frame_number = 0u64;
             let mut outputs: Vec<Vec<u8>> = Vec::new();
@@ -527,21 +547,39 @@ impl Pipeline {
                 frames_done += batch_frames;
                 if policy.use_gpu() {
                     let mut work = spare.pop().expect("a work set is free");
+                    // Adaptive mode: the last frames of a GPU-bound batch are encoded on the CPU meanwhile.
+                    let tail = policy.cpu_tail(batch_frames as usize);
+                    let gpu_frames = batch_frames as usize - tail;
                     let t0 = Instant::now();
-                    self.analyze_batch(&encoders, &batch, frame_number, &mut work);
-                    let _ = recycle.send(batch);
+                    self.analyze_batch(&encoders, &batch, frame_number, gpu_frames, &mut work);
                     let t1 = Instant::now();
                     self.pool.install(|| work.gather())?;
                     timing.phases[0] += t1 - t0;
                     timing.phases[1] += t1.elapsed();
                     work.host_time = t0.elapsed();
-                    frame_number += work.frames as u64;
+                    let tail_number = frame_number + gpu_frames as u64;
+                    frame_number += batch_frames;
                     to_gpu.send(work).map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
+                    let mut t = spare_tails.pop().unwrap_or_default();
+                    (t.from, t.count, t.samples) = (gpu_frames, tail, batch.samples);
+                    if tail > 0 {
+                        let start = Instant::now();
+                        self.encode_cpu_frames(&encoders, &batch, gpu_frames, tail, tail_number, &mut t.outputs)?;
+                        // Fewer frames than threads take as long as one round of all threads: count it as
+                        // such, so the rate stays the one of a full pool.
+                        policy.record_cpu(tail.max(self.pool.current_num_threads()) as u64, start.elapsed());
+                        self.usage.cpu_frames += tail as u64;
+                    }
+                    tails.push_back(t);
+                    let _ = recycle.send(batch);
                     in_flight += 1;
                     if in_flight == 2 {
                         let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
                         in_flight -= 1;
                         self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing, &mut policy)?;
+                        let t = tails.pop_front().expect("a tail per GPU batch");
+                        self.write_tail(&t, writer)?;
+                        spare_tails.push(t);
                         progress(writer.samples_written(), total);
                         spare.push(done);
                     }
@@ -551,6 +589,9 @@ impl Pipeline {
                         let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
                         in_flight -= 1;
                         self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing, &mut policy)?;
+                        let t = tails.pop_front().expect("a tail per GPU batch");
+                        self.write_tail(&t, writer)?;
+                        spare_tails.push(t);
                         spare.push(done);
                     }
                     let start = Instant::now();
@@ -564,6 +605,9 @@ impl Pipeline {
             for _ in 0..in_flight {
                 let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
                 self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing, &mut policy)?;
+                let t = tails.pop_front().expect("a tail per GPU batch");
+                self.write_tail(&t, writer)?;
+                spare_tails.push(t);
                 progress(writer.samples_written(), total);
             }
             Ok::<(), Error>(())
@@ -575,12 +619,29 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Lists the candidates of every frame of `batch` into `work.plans` (CPU threads).
+    /// Writes the CPU-encoded tail of a GPU batch.
     #[cfg(feature = "gpu")]
-    fn analyze_batch(&self, encoders: &[Mutex<FrameEncoder>], batch: &Batch, first_frame: u64, work: &mut GpuWork) {
+    fn write_tail<W: Write>(&self, tail: &Tail, writer: &mut StreamWriter<W>) -> Result<()> {
         let bs = self.cfg.block_size;
-        let got = batch.samples;
-        let frames = got.div_ceil(bs);
+        for (i, out) in tail.outputs[..tail.count].iter().enumerate() {
+            let len = (tail.samples - (tail.from + i) * bs).min(bs);
+            writer.write_frame(out, len as u32)?;
+        }
+        Ok(())
+    }
+
+    /// Lists the candidates of the first `frames` frames of `batch` into `work.plans` (CPU threads).
+    #[cfg(feature = "gpu")]
+    fn analyze_batch(
+        &self,
+        encoders: &[Mutex<FrameEncoder>],
+        batch: &Batch,
+        first_frame: u64,
+        frames: usize,
+        work: &mut GpuWork,
+    ) {
+        let bs = self.cfg.block_size;
+        let got = batch.samples.min(frames * bs);
         let frame_format = self.frame_format();
         work.frames = frames;
         work.samples_in_batch = got;
@@ -652,9 +713,7 @@ impl Pipeline {
         timing.phases[2] += work.gpu_time;
         timing.phases[3] += t1 - t0;
         timing.phases[4] += t1.elapsed();
-        // In steady state the GPU evaluates one batch while the CPU threads prepare the next and finish the
-        // previous one, so a batch costs the longer of its CPU-side and its GPU time.
-        policy.record_gpu(frames as u64, (work.host_time + t0.elapsed()).max(work.gpu_time));
+        policy.record_gpu(frames as u64, work.host_time + t0.elapsed(), work.gpu_time);
         timing.jobs += work.jobs.len();
         timing.batches += 1;
         timing.frames += frames as u64;
@@ -672,6 +731,17 @@ impl Pipeline {
     fn frame_format(&self) -> FrameFormat {
         FrameFormat { sample_rate: self.format.sample_rate, bits_per_sample: self.format.bits_per_sample }
     }
+}
+
+/// Frames `from..from + count` of a GPU batch (of `samples` samples per channel), encoded on the CPU while the
+/// GPU evaluates the others; written right after the batch's GPU frames.
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+struct Tail {
+    outputs: Vec<Vec<u8>>,
+    from: usize,
+    count: usize,
+    samples: usize,
 }
 
 /// One batch on its way through the GPU path: frame plans, the flattened candidates and their sizes.
@@ -807,6 +877,9 @@ const MIN_PROBE_INTERVAL: f64 = 16.0;
 /// Most batches between re-measurements, so a path that became faster is noticed.
 #[cfg(feature = "gpu")]
 const MAX_PROBE_INTERVAL: f64 = 1024.0;
+/// Largest share of a GPU batch that adaptive mode encodes on the CPU alongside the GPU.
+#[cfg(feature = "gpu")]
+const MAX_CPU_SHARE: f64 = 0.5;
 /// Share of the run that re-measuring the slower path may cost.
 #[cfg(feature = "gpu")]
 const PROBE_BUDGET: f64 = 0.02;
@@ -827,6 +900,9 @@ struct Policy {
     /// Decaying sums of seconds and frames per path.
     cpu: (f64, f64),
     gpu_rate: (f64, f64),
+    /// CPU-side and device time of GPU batches, kept apart for the CPU share of a batch.
+    gpu_host: (f64, f64),
+    gpu_device: (f64, f64),
     gpu_batches: u32,
     since_probe: u32,
     probing_gpu: u32,
@@ -843,6 +919,8 @@ impl Policy {
             gpu_name: None,
             cpu: (0.0, 0.0),
             gpu_rate: (0.0, 0.0),
+            gpu_host: (0.0, 0.0),
+            gpu_device: (0.0, 0.0),
             gpu_batches: 0,
             since_probe: 0,
             probing_gpu: 0,
@@ -928,9 +1006,31 @@ impl Policy {
         self.cpu = (self.cpu.0 * DECAY + time.as_secs_f64(), self.cpu.1 * DECAY + frames as f64);
     }
 
-    fn record_gpu(&mut self, frames: u64, time: Duration) {
+    /// A GPU batch of `frames` frames whose CPU side took `host` and whose evaluation took `device`.
+    fn record_gpu(&mut self, frames: u64, host: Duration, device: Duration) {
         self.gpu_batches += 1;
-        self.gpu_rate = (self.gpu_rate.0 * DECAY + time.as_secs_f64(), self.gpu_rate.1 * DECAY + frames as f64);
+        let decay = |(t, f): (f64, f64), time: Duration| (t * DECAY + time.as_secs_f64(), f * DECAY + frames as f64);
+        // In steady state the GPU evaluates one batch while the CPU threads prepare the next and finish the
+        // previous one, so a batch costs the longer of the two.
+        self.gpu_rate = decay(self.gpu_rate, host.max(device));
+        self.gpu_host = decay(self.gpu_host, host);
+        self.gpu_device = decay(self.gpu_device, device);
+    }
+
+    /// Frames of a GPU batch of `frames` frames to encode on the CPU while the GPU evaluates the rest (adaptive
+    /// mode only). With per-frame costs E on the device, H on the CPU side of GPU frames and C for CPU encoding,
+    /// a share f balances both sides when (1 - f) E = (1 - f) H + f C, so f = (E - H) / (E - H + C); it is 0
+    /// unless the device is the bottleneck.
+    fn cpu_tail(&self, frames: usize) -> usize {
+        let rate = |(t, f): (f64, f64)| if f > 0.0 { Some(t / f) } else { None };
+        let (Some(c), Some(h), Some(e)) = (rate(self.cpu), rate(self.gpu_host), rate(self.gpu_device)) else {
+            return 0;
+        };
+        if !self.adaptive || e <= h {
+            return 0;
+        }
+        let share = ((e - h) / (e - h + c)).clamp(0.0, MAX_CPU_SHARE);
+        ((frames as f64 * share) as usize).min(frames.saturating_sub(1))
     }
 
     fn report(&self) {
@@ -938,6 +1038,7 @@ impl Policy {
             return;
         }
         let per = |(t, f): (f64, f64)| if f > 0.0 { format!("{:.3} ms/frame", t / f * 1e3) } else { "-".into() };
+        eprintln!("rates: cpu {} host {} device {}", per(self.cpu), per(self.gpu_host), per(self.gpu_device));
         eprintln!(
             "adaptive: {} CPU batches ({}), {} GPU batches ({}), GPU {}",
             self.cpu_batches_total,
@@ -964,7 +1065,7 @@ mod tests {
         for _ in 0..batches {
             if policy.use_gpu() {
                 gpu += 1;
-                policy.record_gpu(FRAMES, cost(gpu_ms));
+                policy.record_gpu(FRAMES, cost(gpu_ms), cost(gpu_ms));
             } else {
                 policy.record_cpu(FRAMES, cost(cpu_ms));
             }
