@@ -227,9 +227,10 @@ impl EngineUsage {
 enum Engine {
     /// Search and evaluation on the CPU threads.
     Cpu,
-    /// Analysis on the CPU, exact candidate evaluation on a GPU for every batch.
+    /// Analysis on the CPU, exact candidate evaluation on a GPU for every batch. The device (backend, index) is
+    /// opened by the GPU thread while the first batches are read and analysed.
     #[cfg(feature = "gpu")]
-    Gpu(Box<dyn flac_gpu::Evaluator>),
+    Gpu(flac_gpu::BackendKind, Option<usize>),
     /// Per batch the faster of CPU and GPU path by measurement. The GPU (OpenCL device index or the best
     /// GPU) is opened in the background once the projected CPU time justifies it.
     #[cfg(feature = "gpu")]
@@ -242,7 +243,7 @@ impl Engine {
             Backend::Cpu => Ok(Engine::Cpu),
             Backend::Auto => Ok(Self::auto(opts)),
             #[cfg(feature = "gpu")]
-            Backend::Gpu(kind) => Ok(Engine::Gpu(flac_gpu::open(kind, opts.gpu_device).map_err(|e| Error::Gpu(e.0))?)),
+            Backend::Gpu(kind) => Ok(Engine::Gpu(kind, opts.gpu_device)),
             #[cfg(not(feature = "gpu"))]
             Backend::Gpu(kind) => Err(Error::Config(format!("the {kind} backend is not available in this build"))),
         }
@@ -474,9 +475,14 @@ impl Pipeline {
             let encode_result = match std::mem::replace(&mut self.engine, Engine::Cpu) {
                 Engine::Cpu => self.encode_batches(from_reader, to_reader, &sink, total, progress),
                 #[cfg(feature = "gpu")]
-                Engine::Gpu(gpu) => {
-                    self.encode_batches_gpu(GpuSource::Ready(gpu), from_reader, to_reader, &sink, total, progress)
-                }
+                Engine::Gpu(kind, device) => self.encode_batches_gpu(
+                    GpuSource::Fixed(kind, device),
+                    from_reader,
+                    to_reader,
+                    &sink,
+                    total,
+                    progress,
+                ),
                 #[cfg(feature = "gpu")]
                 Engine::Adaptive(device) => {
                     self.encode_batches_gpu(GpuSource::Lazy(device), from_reader, to_reader, &sink, total, progress)
@@ -607,18 +613,28 @@ impl Pipeline {
         std::thread::scope(|scope| {
             let (to_gpu, gpu_input) = mpsc::sync_channel::<GpuWork>(1);
             let (gpu_output, from_gpu) = mpsc::channel::<GpuWork>();
-            let (ready_tx, ready_rx) = mpsc::channel::<Option<String>>();
+            // The GPU thread reports the opened device's name, or why none could be opened.
+            let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<String, String>>();
+            // A closed channel to or from the GPU thread: the reason it reported, if any.
+            let gpu_stopped = |ready_rx: &mpsc::Receiver<std::result::Result<String, String>>| match ready_rx.try_recv()
+            {
+                Ok(Err(reason)) => Error::Gpu(reason),
+                _ => Error::Gpu("GPU thread stopped".into()),
+            };
             let mut worker = Some((gpu_input, gpu_output, ready_tx));
             // Opens the device (unless given) and evaluates work sets until the input channel closes.
             let mut start_gpu = |source: GpuSource| {
                 let (gpu_input, gpu_output, ready_tx) = worker.take().expect("GPU thread starts once");
                 scope.spawn(move || {
                     let gpu = match source {
-                        GpuSource::Ready(gpu) => Some(gpu),
-                        GpuSource::Lazy(device) => open_auto_gpu(device),
+                        GpuSource::Fixed(kind, device) => flac_gpu::open(kind, device).map_err(|e| e.0),
+                        GpuSource::Lazy(device) => open_auto_gpu(device).ok_or_else(|| "no suitable GPU".into()),
                     };
-                    let _ = ready_tx.send(gpu.as_ref().map(|g| format!("{}: {}", g.device().backend, g.device().name)));
-                    let Some(mut gpu) = gpu else {
+                    let _ = ready_tx.send(match &gpu {
+                        Ok(g) => Ok(format!("{}: {}", g.device().backend, g.device().name)),
+                        Err(e) => Err(e.clone()),
+                    });
+                    let Ok(mut gpu) = gpu else {
                         return;
                     };
                     // Up to `device_slots` batches on the device, so the next upload overlaps the current
@@ -703,9 +719,10 @@ impl Pipeline {
                 });
             };
             if !policy.adaptive {
-                // A fixed GPU is open already; wait for the thread to report it.
+                // A fixed GPU opens on its thread while the first batches are read and analysed; they wait for it
+                // in the channel.
                 start_gpu(source.take().unwrap());
-                policy.gpu_ready(ready_rx.recv().ok().flatten());
+                policy.assume_gpu();
             }
 
             let mut spare = vec![GpuWork::default(), GpuWork::default()];
@@ -728,7 +745,7 @@ impl Pipeline {
                         ready_rx.try_recv().ok()
                     };
                     if let Some(ready) = ready {
-                        policy.gpu_ready(ready);
+                        policy.gpu_ready(ready.ok());
                     }
                 }
                 frames_done += batch_frames;
@@ -746,7 +763,7 @@ impl Pipeline {
                     work.host_time = t0.elapsed();
                     let tail_number = frame_number + gpu_frames as u64;
                     frame_number += batch_frames;
-                    to_gpu.send(work).map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
+                    to_gpu.send(work).map_err(|_| gpu_stopped(&ready_rx))?;
                     let mut t = spare_tails.pop().unwrap_or_default();
                     (t.from, t.count, t.samples) = (gpu_frames, tail, batch.samples);
                     if tail > 0 {
@@ -764,7 +781,7 @@ impl Pipeline {
                     let _ = recycle.send(batch);
                     in_flight += 1;
                     if in_flight == 2 {
-                        let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
+                        let done = from_gpu.recv().map_err(|_| gpu_stopped(&ready_rx))?;
                         in_flight -= 1;
                         self.finish_batch(&encoders, &done, sink, &mut timing, &mut policy)?;
                         let mut t = tails.pop_front().expect("a tail per GPU batch");
@@ -777,7 +794,7 @@ impl Pipeline {
                 } else {
                     // Earlier GPU batches go first.
                     while in_flight > 0 {
-                        let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
+                        let done = from_gpu.recv().map_err(|_| gpu_stopped(&ready_rx))?;
                         in_flight -= 1;
                         self.finish_batch(&encoders, &done, sink, &mut timing, &mut policy)?;
                         let mut t = tails.pop_front().expect("a tail per GPU batch");
@@ -793,8 +810,16 @@ impl Pipeline {
                 }
             }
             drop(to_gpu);
+            if !policy.adaptive {
+                // The fixed GPU's name (reported before it took any work), or why it could not be opened.
+                match ready_rx.recv() {
+                    Ok(Ok(name)) => policy.gpu_name = Some(name),
+                    Ok(Err(reason)) => return Err(Error::Gpu(reason)),
+                    Err(_) => {}
+                }
+            }
             for _ in 0..in_flight {
-                let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
+                let done = from_gpu.recv().map_err(|_| gpu_stopped(&ready_rx))?;
                 self.finish_batch(&encoders, &done, sink, &mut timing, &mut policy)?;
                 let mut t = tails.pop_front().expect("a tail per GPU batch");
                 self.write_tail(&mut t, sink)?;
@@ -1103,10 +1128,11 @@ impl PhaseTiming {
     }
 }
 
-/// The GPU evaluator: open already (fixed backend) or opened on demand (adaptive, OpenCL device index).
+/// The GPU evaluator to open on the GPU thread: a fixed backend and device (an error if it cannot be opened) or,
+/// in adaptive mode, the best suitable GPU (OpenCL device index), opened on demand.
 #[cfg(feature = "gpu")]
 enum GpuSource {
-    Ready(Box<dyn flac_gpu::Evaluator>),
+    Fixed(flac_gpu::BackendKind, Option<usize>),
     Lazy(Option<usize>),
 }
 
@@ -1197,6 +1223,11 @@ impl Policy {
                 remaining * self.cpu.0 / self.cpu.1 >= AUTO_GPU_MIN_SECONDS
             }
         }
+    }
+
+    /// Fixed backend: every batch goes to the GPU, which opens on its thread meanwhile.
+    fn assume_gpu(&mut self) {
+        self.gpu = Some(Some(()));
     }
 
     fn gpu_ready(&mut self, name: Option<String>) {
