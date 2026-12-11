@@ -51,6 +51,16 @@ FN uint escape_width(uint magnitude, ulong sum) {
     return 33u - (uint)clz(magnitude);
 }
 
+// Estimated partition size for the order choice; must match `partition_estimate` in flac-core's rice.rs:
+// Rice estimate minus the average overstatement n(2^k - 1)/2^(k+1) of sum >> k, or the exact escape cost.
+FN ulong partition_estimate(ulong n, ulong sum, uint width) {
+    ulong rice;
+    uint k = estimate_param(sum, n, &rice);
+    if (k > 0) rice -= (n * (((ulong)1 << k) - 1)) >> (k + 1);
+    if (width <= 31) rice = min(rice, 5 + n * (ulong)width);
+    return rice;
+}
+
 // Highest usable order up to max_po: divides the block and leaves the first partition non-empty.
 FN uint max_usable_order(uint n, uint order, uint max_po) {
     uint po = max_po;
@@ -278,9 +288,7 @@ FN void evaluate_body(GLOBAL_RO int *samples, GLOBAL_RO Job *jobs, GLOBAL uint *
             uint p = i + 1 - (1u << po);
             ulong plen = n >> po;
             ulong np = p == 0 ? plen - order : plen;
-            ulong cost;
-            estimate_param(sums[i], np, &cost);
-            estimates[i] = 4 + cost;
+            estimates[i] = 4 + partition_estimate(np, sums[i], escape_width(mags[i], sums[i]));
         }
         BARRIER_LOCAL();
         ulong best_estimate = INVALID;

@@ -49,6 +49,18 @@ fn escape_width(magnitude: u32, sum: u64) -> u32 {
     }
 }
 
+/// Estimated coded size of one partition (without its parameter field) for choosing the partition order.
+///
+/// `sum >> k` overstates `sum(u >> k)` by about `n(2^k - 1)/2^(k+1)` (the dropped low bits average half their
+/// range), so that amount is taken off the Rice estimate. Escape coding is counted exactly: without it, all-zero or
+/// near-silent partitions look as expensive as `n` bits and finer orders are never chosen for them.
+#[inline]
+fn partition_estimate(n: u64, sum: u64, width: u32) -> u64 {
+    let (k, rice) = estimate_param(sum, n);
+    let rice = if k > 0 { rice - ((n * ((1u64 << k) - 1)) >> (k + 1)) } else { rice };
+    if width <= 31 { rice.min(5 + n * width as u64) } else { rice }
+}
+
 /// Lower bound on the coded size of one partition (without its parameter field).
 ///
 /// `sum(u >> k) >= (S - n(2^k - 1)) / 2^k`, so `n(k+1) + max(0, (S + n)/2^k - n)` bounds the Rice cost for
@@ -164,11 +176,12 @@ impl RiceScratch {
     /// Estimated residual section size at partition order `po` (parameter fields counted as 4 bits).
     fn estimate(&self, po: u32, block_size: usize, order: usize) -> u64 {
         let len = (block_size >> po) as u64;
-        let sums = &self.sums[level(po)];
+        let range = level(po);
+        let (sums, mags) = (&self.sums[range.clone()], &self.magnitudes[range]);
         let mut estimate = 0u64;
         for (p, &sum) in sums.iter().enumerate() {
             let n = if p == 0 { len - order as u64 } else { len };
-            estimate += 4 + estimate_param(sum, n).1;
+            estimate += 4 + partition_estimate(n, sum, escape_width(mags[p], sum));
         }
         estimate
     }
