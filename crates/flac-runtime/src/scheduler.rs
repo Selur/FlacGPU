@@ -286,7 +286,10 @@ struct Batch {
 const BATCHES_IN_FLIGHT: usize = 3;
 
 impl Pipeline {
-    /// Reads, hashes and deinterleaves on a reader thread while the pool encodes the previous batch.
+    /// Reads and deinterleaves on a reader thread and hashes on a second thread while the pool encodes the previous
+    /// batch.
+    ///
+    /// MD5 is serial and the slowest step at low levels; on its own thread it overlaps with reading and encoding.
     fn run<W: Write>(
         &mut self,
         source: &mut dyn PcmSource,
@@ -308,9 +311,25 @@ impl Pipeline {
         }
 
         let (read_result, encode_result) = std::thread::scope(|scope| {
-            let reader = scope.spawn(move || -> Result<Option<Md5>> {
+            // MD5 input bytes travel to the hasher and back for reuse.
+            let (to_hasher, hasher_in) = mpsc::sync_channel::<Vec<u8>>(2);
+            let (hash_back, hashed) = mpsc::channel::<Vec<u8>>();
+            for _ in 0..3 {
+                hash_back.send(Vec::new()).expect("receiver alive");
+            }
+            let hashing = md5.is_some();
+            let hasher = scope.spawn(move || -> Option<Md5> {
+                while let Ok(buf) = hasher_in.recv() {
+                    if let Some(m) = md5.as_mut() {
+                        m.update(&buf);
+                    }
+                    // The reader may be gone already; keep hashing what is queued.
+                    let _ = hash_back.send(buf);
+                }
+                md5
+            });
+            let reader = scope.spawn(move || -> Result<()> {
                 let mut interleaved = Vec::new();
-                let mut md5_bytes = Vec::new();
                 // The first batch is small so adaptive scheduling has a measurement early.
                 let mut frames = threads.max(4);
                 // Ends when the input ends or the encoder stops taking batches.
@@ -321,20 +340,24 @@ impl Pipeline {
                     if got == 0 {
                         break;
                     }
-                    if let Some(m) = md5.as_mut() {
-                        md5_input(&interleaved, md5_width, &mut md5_bytes);
-                        m.update(&md5_bytes);
-                    }
                     for (ch, buf) in batch.channels.iter_mut().enumerate() {
                         buf.clear();
-                        buf.extend(interleaved.iter().skip(ch).step_by(nch));
+                        buf.resize(got, 0);
+                        for (o, f) in buf.iter_mut().zip(interleaved.chunks_exact(nch)) {
+                            *o = f[ch];
+                        }
                     }
                     batch.samples = got;
+                    if hashing {
+                        let mut bytes = hashed.recv().expect("hasher alive");
+                        md5_input(&interleaved, md5_width, &mut bytes);
+                        to_hasher.send(bytes).expect("hasher alive");
+                    }
                     if to_encoder.send(batch).is_err() || got % bs != 0 {
                         break;
                     }
                 }
-                Ok(md5)
+                Ok(())
             });
             let encode_result = match std::mem::replace(&mut self.engine, Engine::Cpu) {
                 Engine::Cpu => self.encode_batches(from_reader, to_reader, writer, total, progress),
@@ -347,7 +370,9 @@ impl Pipeline {
                     self.encode_batches_gpu(GpuSource::Lazy(device), from_reader, to_reader, writer, total, progress)
                 }
             };
-            (reader.join().expect("reader thread panicked"), encode_result)
+            let read_result = reader.join().expect("reader thread panicked");
+            let md5 = hasher.join().expect("hasher thread panicked");
+            (read_result.map(|()| md5), encode_result)
         });
         self.md5 = read_result?;
         encode_result

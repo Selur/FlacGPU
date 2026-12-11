@@ -8,6 +8,15 @@ The GPU evaluates predictor candidates with integer arithmetic only; analysis an
 
 Every subframe is chosen by its exact encoded size, and the output decodes bit-exactly with the reference `flac`.
 
+## Speed
+
+flacgpu is not a faster libFLAC. At the same level it evaluates more predictor candidates and picks each subframe by
+its exact size, so its files are usually slightly smaller than those of `flac`, but on a fast multicore CPU it takes
+longer than a multithreaded `flac` 1.5 at the same level. The GPU backends are mainly a way to move work away from
+the CPU: with `--backend opencl` or `metal` the GPU evaluates the candidates and the CPU only analyzes the audio and
+writes the file, and `auto` hands work to the GPU when that is faster. This helps most at high levels, on a weaker CPU,
+or when the CPU is busy with other work.
+
 ## Usage
 
 ```
