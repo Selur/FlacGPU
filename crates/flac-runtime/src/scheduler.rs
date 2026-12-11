@@ -139,7 +139,10 @@ pub fn encode(
                 let md5 = pipeline.md5.take().map(|m| m.finalize().into());
                 check_input_md5(md5, expected_md5)?;
                 let (file, _) = writer.finish_seekable(md5)?;
-                file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+                let file = file.into_inner().map_err(|e| e.into_error())?;
+                if opts.fsync {
+                    file.sync_all()?;
+                }
                 Ok((s, s.div_ceil(pipeline.cfg.block_size as u64), b))
             })();
             match result {

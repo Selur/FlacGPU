@@ -84,6 +84,10 @@ struct Cli {
     #[arg(long)]
     no_seektable: bool,
 
+    /// Do not flush the output file to disk before it replaces the target (faster; a crash can leave it truncated).
+    #[arg(long)]
+    no_fsync: bool,
+
     /// Copy tags, pictures, cue sheet and application blocks from FLAC input.
     #[arg(long)]
     copy_tags: bool,
@@ -157,6 +161,7 @@ fn options(cli: &Cli) -> EncodeOptions {
         md5: !cli.no_md5,
         verify: cli.verify,
         seek_table: !cli.no_seektable,
+        fsync: !cli.no_fsync,
         copy_tags: cli.copy_tags,
         threads: cli.threads,
         backend: match cli.backend {

@@ -31,7 +31,7 @@ flacgpu --list-devices                # CPU features, kernels, GPU devices
 flacgpu --show-config -8              # effective encoder settings
 ```
 
-Options: `-V/--verify` (decode every frame and compare), `-b/--block-size`, `--max-lpc-order`, `-p/--padding`, `--lax`, `--no-md5`, `--no-seektable`, `--copy-tags` (FLAC input), `-f/--force`, `-q/--quiet`, `--version`, `--threads`, `--backend auto|cpu|opencl|metal|cuda`, `--gpu-device`, `--cpu-optimization auto|scalar|portable|sse41|avx|avx2|avx512`.
+Options: `-V/--verify` (decode every frame and compare), `-b/--block-size`, `--max-lpc-order`, `-p/--padding`, `--lax`, `--no-md5`, `--no-seektable`, `--no-fsync` (skip flushing the file to disk before it replaces the target), `--copy-tags` (FLAC input), `-f/--force`, `-q/--quiet`, `--version`, `--threads`, `--backend auto|cpu|opencl|metal|cuda`, `--gpu-device`, `--cpu-optimization auto|scalar|portable|sse41|avx|avx2|avx512`.
 
 Input: WAV/RF64 (PCM or WAVE_FORMAT_EXTENSIBLE) or FLAC (an ID3v2 tag in front is skipped), 4–24 bits, 1–8 channels.
 FLAC input needs `-o`. Its stored MD5 is checked against the decoded audio unless `--no-md5` is given. Without

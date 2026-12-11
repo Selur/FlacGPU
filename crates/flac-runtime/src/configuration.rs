@@ -28,6 +28,8 @@ pub struct EncodeOptions {
     /// Decode every frame after encoding and compare it with the input.
     pub verify: bool,
     pub seek_table: bool,
+    /// Flush a file output to disk before it replaces the target.
+    pub fsync: bool,
     /// Copy tags, pictures, cue sheet and application blocks from the input (FLAC input only).
     pub copy_tags: bool,
     /// None uses all logical CPUs.
@@ -48,6 +50,7 @@ impl Default for EncodeOptions {
             md5: true,
             verify: false,
             seek_table: true,
+            fsync: true,
             copy_tags: false,
             threads: None,
             backend: Backend::Auto,
