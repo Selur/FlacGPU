@@ -49,7 +49,7 @@ pub struct EncoderConfig {
     /// blocking). The split with the fewest bytes wins.
     pub variable_blocks: u32,
     /// Variable blocking: level of the cheaper encoder that chooses the split (`None`: every split is coded in
-    /// full). Set from `SPLIT_SCOUT_LEVEL` for higher levels.
+    /// full). Set from `split_scout_level`.
     pub split_scout: Option<u8>,
 }
 
@@ -59,8 +59,16 @@ pub const DEFAULT_BLOCK_SIZE: usize = 4096;
 pub const MAX_LEVEL: u8 = 11;
 /// Default compression level.
 pub const DEFAULT_LEVEL: u8 = 8;
-/// Variable blocking above this level lets an encoder of this level choose the split.
-pub const SPLIT_SCOUT_LEVEL: u8 = 3;
+/// Level of the encoder that chooses the variable-blocking split at `level` (`None`: every split is coded in full).
+/// Levels 4..=6 use level 0, which keeps about as much of the gain as level 3 at much lower cost (2026-12-11:
+/// 95-96 % of the full-tree gain either way; level 5 on 100 min 3.60 -> 2.61 s); from level 7 on level 3.
+pub fn split_scout_level(level: u8) -> Option<u8> {
+    match level {
+        0..=3 => None,
+        4..=6 => Some(0),
+        _ => Some(3),
+    }
+}
 /// Smallest block a variable-blocking split may produce.
 pub const MIN_SPLIT_BLOCK: usize = 64;
 /// LPC orders per window evaluated with `make_fast`.

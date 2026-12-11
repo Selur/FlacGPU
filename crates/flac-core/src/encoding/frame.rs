@@ -236,7 +236,7 @@ impl FrameEncoder {
     }
 
     /// The frames to code in full for one block of variable blocking. Without a scout (levels up to
-    /// `SPLIT_SCOUT_LEVEL`): every node of the split tree. With one: the cheaper scout encoder codes every node, the
+    /// 3, `split_scout_level`): every node of the split tree. With one: the cheaper scout encoder codes every node, the
     /// split it finds smallest is kept, and only the whole block and that split's frames are coded in full. Both
     /// the CPU and the GPU path call this, so they decide alike.
     pub fn split_candidates(&mut self, channels: &[&[i32]], format: FrameFormat, first_sample: u64) -> SplitPlan {
@@ -445,7 +445,7 @@ mod tests {
         use crate::decode::{StreamFormat, decode_frame};
         let format = FrameFormat { sample_rate: 44100, bits_per_sample: 16 };
         let stream = StreamFormat { sample_rate: 44100, channels: 2, bits_per_sample: 16 };
-        for scout in [None, Some(super::super::config::SPLIT_SCOUT_LEVEL)] {
+        for scout in [None, Some(0), Some(3)] {
             let mut cfg = EncoderConfig::level(5).unwrap();
             cfg.variable_blocks = 2;
             cfg.split_scout = scout;

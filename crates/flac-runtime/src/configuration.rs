@@ -85,8 +85,8 @@ impl EncodeOptions {
             cfg.make_fast();
         }
         cfg.variable_blocks = self.variable_blocks;
-        if self.variable_blocks > 0 && self.level > flac_core::encoding::config::SPLIT_SCOUT_LEVEL {
-            cfg.split_scout = Some(flac_core::encoding::config::SPLIT_SCOUT_LEVEL);
+        if self.variable_blocks > 0 {
+            cfg.split_scout = flac_core::encoding::config::split_scout_level(self.level);
         }
         cfg.validate(sample_rate, self.lax)?;
         Ok(cfg)

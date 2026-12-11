@@ -13,7 +13,7 @@ fullscale -0 3e414afc6da30d4fd5549600da2ec98a
 fullscale -11 --lax 1db7fc7d48f0f737c5c09b7d5287bb11
 fullscale -3 fe6e3abb2cd09fff73562d1d29053b9b
 fullscale -5 fe6e3abb2cd09fff73562d1d29053b9b
-fullscale -5 --variable-blocksize 59421df0a2df63c42e77e6813a04f4e7
+fullscale -5 --variable-blocksize 4b3826026b95a45e8892c389811cde08
 fullscale -5 -b 1152 4e734d2e2a5a6a719456847eb743cf25
 fullscale -8 1db7fc7d48f0f737c5c09b7d5287bb11
 fullscale -8 --fast 7b1c4d749283bd24271008712d8892ba
@@ -73,7 +73,7 @@ silence44 -0 3b7ff1eeb7960f3a6c7cc97909812bcb
 silence44 -11 --lax c5aee1e649c7f266abcd58d685b4ac63
 silence44 -3 d26722ca982987f521d591aeaf23316a
 silence44 -5 c66cce915fb000ff9f91dc029d8e36d8
-silence44 -5 --variable-blocksize de18cb3749f4a666dac57de9ec9accb4
+silence44 -5 --variable-blocksize cfdc2b0cb216303878cd7660bdd6d402
 silence44 -5 -b 1152 b10b2a3e04422b5f087fb3562f4adb10
 silence44 -8 c5aee1e649c7f266abcd58d685b4ac63
 silence44 -8 --fast 9b4421d635ba060ca8714f0952d86a3c
@@ -83,7 +83,7 @@ speech16k -0 d74b6dcf4bd6740f9ac07ad47396fe6c
 speech16k -11 --lax e9de9b84e50907f5e8b6f7303eb8e4eb
 speech16k -3 402a580474c239ddbb7cdfdd12050263
 speech16k -5 3bc4f8525772067a09ec9f45c4b0675b
-speech16k -5 --variable-blocksize 850815cf0ae1807f58c5b906f6413f98
+speech16k -5 --variable-blocksize 6fafd5b6b1936f432ef5ad9637dedd13
 speech16k -5 -b 1152 7fe5ff211f306a919e9a4f731b08cc2a
 speech16k -8 11f9e2a0073d7c3ef90b905086f59260
 speech16k -8 --fast 4bdf5afb35fec56a4216d592bebffff3
@@ -103,7 +103,7 @@ wasted24 -0 264b667e853e551e42a30755d3acb9db
 wasted24 -11 --lax d7c3d63b42a4ccd9bee2455202dd97ae
 wasted24 -3 01d970a89e379124e0accbafb0343b4a
 wasted24 -5 b658b3c78fe5ff34c86cca451fd3e5c9
-wasted24 -5 --variable-blocksize c8103096c2c0e58da9160a20b347f384
+wasted24 -5 --variable-blocksize 96ea18162754fe837968fdf096aee1b8
 wasted24 -5 -b 1152 b9829d85c8bddb58d0abb8d6ec94fddf
 wasted24 -8 e22a6cb3500cd9c56c5997879029e79a
 wasted24 -8 --fast fbd1f78644438c41ca8001c484c87413
@@ -113,7 +113,7 @@ woodmetal -0 77bc0e3d6cd9883d03e95200a19bd924
 woodmetal -11 --lax bb6f78070301ec4ff3c15d9ed72b05d7
 woodmetal -3 21b5972a2cb86c4aaaeb83f6d754cbbc
 woodmetal -5 01d6c2151a7546cd506410d99746a320
-woodmetal -5 --variable-blocksize 92e04cea3731f2ebc2a8c0f5270cc58a
+woodmetal -5 --variable-blocksize 7ce2358295eb563cc9871a9c1ed7c07b
 woodmetal -5 -b 1152 5d7d2ef2926f31d7ac02eda605fead21
 woodmetal -8 e8e3c78e2763474ae6b333d0a014911b
 woodmetal -8 --fast 6dac8bf46e7d6ed944bdacc080282673
