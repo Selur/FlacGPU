@@ -147,7 +147,7 @@ impl MetalEvaluator {
         let info = describe(&device, pos);
         let queue = device.newCommandQueue().ok_or_else(|| GpuError("creating a Metal command queue failed".into()))?;
         // 256 threads fit every Apple GPU; the pipeline reports its own limit, which is checked below.
-        let work_group = 256usize;
+        let work_group = crate::work_group_override().unwrap_or(256);
         let source = format!("#define WG {work_group}\n{}", ENTRY.replace("#include_body", crate::EVALUATE_BODY));
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(&source), None)

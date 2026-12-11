@@ -68,6 +68,10 @@ pub trait PcmSource: Send {
     fn expected_md5(&self) -> Option<[u8; 16]> {
         None
     }
+    /// Whether the input is a FLAC stream (whose frames are decoded and CRC-checked while reading).
+    fn is_flac(&self) -> bool {
+        false
+    }
 }
 
 /// Little-endian integer container layout of stored samples.

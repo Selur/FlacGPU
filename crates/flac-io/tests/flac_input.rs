@@ -57,6 +57,7 @@ fn build(
         channels: channels.len() as u32,
         bits_per_sample: bits,
         block_size: block_size as u32,
+        min_block_size: block_size as u32,
         total_samples: total.then_some(n as u64),
         seek_interval: None,
         padding: 16,

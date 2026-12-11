@@ -346,4 +346,8 @@ impl<R: Read + Send> PcmSource for FlacReader<R> {
     fn expected_md5(&self) -> Option<[u8; 16]> {
         (self.info.md5 != [0; 16]).then_some(self.info.md5)
     }
+
+    fn is_flac(&self) -> bool {
+        true
+    }
 }

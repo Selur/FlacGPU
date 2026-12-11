@@ -14,6 +14,9 @@ pub struct StreamParams {
     pub channels: u32,
     pub bits_per_sample: u32,
     pub block_size: u32,
+    /// Smallest block a variable-blocking stream may use (equal to `block_size` for fixed blocking); the
+    /// STREAMINFO written first states this range, the final one the sizes actually used.
+    pub min_block_size: u32,
     /// Known in advance (from the input header); None for unbounded input.
     pub total_samples: Option<u64>,
     /// Seek point spacing in samples; None disables the seek table.
@@ -36,6 +39,11 @@ pub struct StreamWriter<W: Write> {
     frame_bytes: u64,
     samples: u64,
     frames: u64,
+    /// Variable blocking: block sizes seen, the last frame's held back (STREAMINFO's minimum excludes it).
+    variable: bool,
+    last_block: Option<u32>,
+    min_seen: Option<u32>,
+    max_seen: u32,
 }
 
 /// Offset of the STREAMINFO payload: "fLaC" plus the 4-byte block header.
@@ -44,7 +52,7 @@ const STREAMINFO_POS: u64 = 8;
 impl<W: Write> StreamWriter<W> {
     pub fn new(mut out: W, p: &StreamParams) -> std::io::Result<Self> {
         let info = StreamInfo {
-            min_block_size: p.block_size as u16,
+            min_block_size: p.min_block_size.min(p.block_size) as u16,
             max_block_size: p.block_size as u16,
             sample_rate: p.sample_rate,
             channels: p.channels,
@@ -84,6 +92,10 @@ impl<W: Write> StreamWriter<W> {
             frame_bytes: 0,
             samples: 0,
             frames: 0,
+            variable: p.min_block_size < p.block_size,
+            last_block: None,
+            min_seen: None,
+            max_seen: 0,
         })
     }
 
@@ -114,6 +126,10 @@ impl<W: Write> StreamWriter<W> {
         self.frame_bytes += frame.len() as u64;
         self.samples = end;
         self.frames += 1;
+        if let Some(prev) = self.last_block.replace(samples) {
+            self.min_seen = Some(self.min_seen.map_or(prev, |m| m.min(prev)));
+        }
+        self.max_seen = self.max_seen.max(samples);
         Ok(())
     }
 
@@ -128,6 +144,11 @@ impl<W: Write> StreamWriter<W> {
     /// Final STREAMINFO for the samples written so far.
     pub fn stream_info(&self, md5: Option<[u8; 16]>) -> StreamInfo {
         let mut info = self.info.clone();
+        if self.variable && self.frames > 0 {
+            // The minimum excludes the last block unless it is the only one.
+            info.min_block_size = self.min_seen.or(self.last_block).unwrap_or(0) as u16;
+            info.max_block_size = self.max_seen as u16;
+        }
         info.total_samples = self.samples;
         info.md5 = md5.unwrap_or([0; 16]);
         info

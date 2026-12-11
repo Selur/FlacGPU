@@ -27,6 +27,8 @@ pub struct EncodeOptions {
     pub md5: bool,
     /// Narrower search (`EncoderConfig::make_fast`).
     pub fast: bool,
+    /// Variable blocking: block splits tried per block (0 = fixed blocking).
+    pub variable_blocks: u32,
     /// Decode every frame after encoding and compare it with the input.
     pub verify: bool,
     pub seek_table: bool,
@@ -51,6 +53,7 @@ impl Default for EncodeOptions {
             padding: 4096,
             md5: true,
             fast: false,
+            variable_blocks: 0,
             verify: false,
             seek_table: true,
             fsync: true,
@@ -80,6 +83,10 @@ impl EncodeOptions {
         }
         if self.fast {
             cfg.make_fast();
+        }
+        cfg.variable_blocks = self.variable_blocks;
+        if self.variable_blocks > 0 && self.level > flac_core::encoding::config::SPLIT_SCOUT_LEVEL {
+            cfg.split_scout = Some(flac_core::encoding::config::SPLIT_SCOUT_LEVEL);
         }
         cfg.validate(sample_rate, self.lax)?;
         Ok(cfg)

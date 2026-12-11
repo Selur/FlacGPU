@@ -11,7 +11,10 @@ pub struct FrameHeader {
     pub channels: u32,
     pub bits_per_sample: u32,
     pub assignment: ChannelAssignment,
+    /// Frame number, or with `variable` blocking the number of the frame's first sample.
     pub frame_number: u64,
+    /// Variable blocking strategy.
+    pub variable: bool,
 }
 
 fn block_size_code(n: u32) -> (u64, Option<(u64, u32)>) {
@@ -63,7 +66,7 @@ impl FrameHeader {
     pub fn write(&self, w: &mut BitWriter) {
         debug_assert!(w.is_aligned());
         let start = w.bytes().len();
-        w.write(0xFFF8, 16); // sync code, reserved bit, fixed blocking strategy
+        w.write(0xFFF8 | self.variable as u64, 16); // sync code, reserved bit, blocking strategy
         let (bs_code, bs_extra) = block_size_code(self.block_size);
         let (sr_code, sr_extra) = sample_rate_code(self.sample_rate);
         w.write(bs_code, 4);

@@ -1,7 +1,7 @@
 //! flacgpu command line.
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
@@ -68,6 +68,10 @@ struct Cli {
     /// Faster, narrower search: at most 2 LPC orders per window, no precision search, partition orders up to 6.
     #[arg(long)]
     fast: bool,
+
+    /// Variable block size: each block may be coded as halves or quarters where that is smaller (about 3x the work).
+    #[arg(long)]
+    variable_blocksize: bool,
 
     /// Padding block size in bytes.
     #[arg(short, long, default_value_t = 4096)]
@@ -139,6 +143,14 @@ struct Cli {
     /// Print the effective encoder configuration and exit.
     #[arg(long)]
     show_config: bool,
+
+    /// Test a FLAC file (decode every frame, check CRCs, sample count and MD5) instead of encoding, as flac -t.
+    #[arg(short = 't', long, conflicts_with_all = ["output", "benchmark", "verify", "copy_tags"])]
+    test: bool,
+
+    /// Encode without writing anything and report the speed (as -o nul, without flushing to disk).
+    #[arg(long, conflicts_with_all = ["output", "copy_tags"])]
+    benchmark: bool,
 }
 
 /// The system's null device as an output name (`nul` on Windows, `/dev/null` elsewhere), as FLACCL accepts it.
@@ -181,6 +193,7 @@ fn options(cli: &Cli) -> EncodeOptions {
         padding: cli.padding,
         md5: !cli.no_md5,
         fast: cli.fast,
+        variable_blocks: if cli.variable_blocksize { 2 } else { 0 },
         verify: cli.verify,
         seek_table: !cli.no_seektable,
         fsync: !cli.no_fsync,
@@ -248,8 +261,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             container_bytes: bits.div_ceil(8) as usize,
         }
     });
+    if cli.test {
+        return test_file(&input, raw, cli.quiet);
+    }
     let output_path = match &cli.output {
         Some(p) => p.clone(),
+        None if cli.benchmark => PathBuf::from(NULL_DEVICE),
         None => default_output(&input)?,
     };
     let output = if output_path.as_os_str() == "-" {
@@ -271,13 +288,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     let show_progress = !cli.quiet && std::io::stderr().is_terminal();
     if !cli.quiet {
         eprintln!(
-            "{} | {} Hz, {}-bit, {} ch | level {}{} | {} threads",
+            "{} | {} Hz, {}-bit, {} ch | level {}{}{} | {} threads",
             input.display(),
             fmt.sample_rate,
             fmt.bits_per_sample,
             fmt.channels,
             cli.level,
             if cli.fast { " fast" } else { "" },
+            if cli.variable_blocksize { " variable blocksize" } else { "" },
             opts.thread_count()
         );
     }
@@ -289,6 +307,25 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
     };
     let stats = flac_runtime::encode(source, output, &opts, &mut progress)?;
+    if cli.benchmark {
+        // Always printed: the speed is the result.
+        let secs = stats.elapsed.as_secs_f64().max(1e-9);
+        let audio = stats.samples as f64 / fmt.sample_rate as f64;
+        println!(
+            "{}: level {}{}{} | {:.3} s, {:.1}x realtime, {:.1} MB/s in | ratio {:.4} ({} B) | {}",
+            input.display(),
+            cli.level,
+            if cli.fast { " fast" } else { "" },
+            if cli.variable_blocksize { " variable blocksize" } else { "" },
+            secs,
+            audio / secs,
+            stats.input_bytes as f64 / secs / 1e6,
+            stats.output_bytes as f64 / stats.input_bytes.max(1) as f64,
+            stats.output_bytes,
+            stats.engine
+        );
+        return Ok(());
+    }
     if !cli.quiet {
         let secs = stats.elapsed.as_secs_f64();
         let audio = stats.samples as f64 / fmt.sample_rate as f64;
@@ -300,6 +337,39 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             secs,
             audio / secs.max(1e-9),
             stats.engine
+        );
+    }
+    Ok(())
+}
+
+/// Output path that discards (`--benchmark`).
+const NULL_DEVICE: &str = if cfg!(windows) { "nul" } else { "/dev/null" };
+
+/// `--test`: decodes and checks a FLAC file.
+fn test_file(input: &Path, raw: Option<RawSpec>, quiet: bool) -> anyhow::Result<()> {
+    let source = flac_io::open_input(input, raw).with_context(|| format!("opening {}", input.display()))?;
+    let rate = source.format().sample_rate;
+    let show_progress = !quiet && std::io::stderr().is_terminal();
+    let mut progress = |done: u64, total: Option<u64>| {
+        if show_progress {
+            if let Some(t) = total.filter(|&t| t > 0) {
+                eprint!("\r{:5.1}%", done as f64 * 100.0 / t as f64);
+            }
+        }
+    };
+    let stats = flac_runtime::check(source, &mut progress).with_context(|| format!("{}", input.display()))?;
+    if !quiet {
+        let secs = stats.elapsed.as_secs_f64().max(1e-9);
+        let md5 = match stats.md5 {
+            flac_runtime::Md5Check::Matches => "MD5 ok",
+            flac_runtime::Md5Check::NotStored => "no MD5 stored, frames ok",
+        };
+        eprintln!(
+            "\r{}: ok ({} samples, {md5}, {:.2} s, {:.1}x realtime)",
+            input.display(),
+            stats.samples,
+            secs,
+            stats.samples as f64 / rate as f64 / secs
         );
     }
     Ok(())

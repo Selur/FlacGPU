@@ -171,7 +171,9 @@ impl OpenClEvaluator {
             return Err(GpuError(format!("{} has no OpenCL compiler", info.name)));
         }
         let max_wg = device.max_work_group_size().map_err(err("querying device"))?;
-        let work_group = if max_wg >= 256 {
+        let work_group = if let Some(wg) = crate::work_group_override().filter(|&w| w <= max_wg) {
+            wg
+        } else if max_wg >= 256 {
             256
         } else if max_wg >= 128 {
             128

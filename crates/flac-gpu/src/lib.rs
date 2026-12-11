@@ -155,6 +155,14 @@ impl JobList {
 }
 
 /// Largest absolute sample of a signal (input of `JobList::push`).
+/// Work-group size override for measurements: `FLACGPU_WORK_GROUP` = 32…1024, a power of two. The output does
+/// not depend on it (integer reductions, ties broken by index).
+#[cfg(any(feature = "opencl", feature = "metal"))]
+pub(crate) fn work_group_override() -> Option<usize> {
+    let v: usize = std::env::var("FLACGPU_WORK_GROUP").ok()?.parse().ok()?;
+    (v.is_power_of_two() && (32..=1024).contains(&v)).then_some(v)
+}
+
 pub fn peak(samples: &[i32]) -> u32 {
     samples.iter().fold(0u32, |m, &x| m.max(x.unsigned_abs()))
 }

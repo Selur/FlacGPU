@@ -1,9 +1,11 @@
 //! Hardware detection, backend selection and the parallel encoding pipeline.
 
+pub mod check;
 pub mod configuration;
 pub mod hardware;
 pub mod scheduler;
 
+pub use check::{CheckStats, Md5Check, check};
 pub use configuration::{Backend, EncodeOptions};
 pub use scheduler::{EncodeStats, Output, encode};
 

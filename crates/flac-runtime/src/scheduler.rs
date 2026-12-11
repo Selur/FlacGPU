@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use flac_core::encoding::frame::FrameFormat;
 #[cfg(feature = "gpu")]
 use flac_core::encoding::frame::FramePlan;
+use flac_core::encoding::frame::{FrameFormat, SplitPlan, split_depth};
 use flac_core::format::metadata::default_channel_mask;
 use flac_core::stream::{StreamParams, StreamWriter};
 use flac_core::{EncoderConfig, FrameEncoder};
@@ -93,6 +93,7 @@ pub fn encode(
         channels: format.channels,
         bits_per_sample: format.bits_per_sample,
         block_size: cfg.block_size as u32,
+        min_block_size: (cfg.block_size >> split_depth(&cfg, cfg.block_size)) as u32,
         total_samples: total,
         seek_interval: (opts.seek_table && seekable).then_some(SEEK_INTERVAL_SECONDS * format.sample_rate as u64),
         padding: opts.padding,
@@ -270,7 +271,7 @@ fn check_input_md5(read: Option<[u8; 16]>, stated: Option<[u8; 16]>) -> Result<(
 }
 
 /// Signed little-endian bytes of `samples`, `width` bytes each, the representation FLAC's MD5 covers.
-fn md5_input(samples: &[i32], width: usize, out: &mut Vec<u8>) {
+pub(crate) fn md5_input(samples: &[i32], width: usize, out: &mut Vec<u8>) {
     out.resize(samples.len() * width, 0);
     match width {
         1 => out.iter_mut().zip(samples).for_each(|(o, &s)| *o = s as u8),
@@ -293,6 +294,50 @@ fn verify_frame(frame: &[u8], input: &[&[i32]], stream: flac_core::decode::Strea
         }
     }
     Ok(())
+}
+
+/// The frames of one block: one frame, or with variable blocking the frames of its split.
+#[derive(Default)]
+struct BlockOut {
+    bytes: Vec<u8>,
+    /// `(samples, bytes)` of each frame in `bytes`.
+    parts: Vec<(u32, usize)>,
+}
+
+impl BlockOut {
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.parts.clear();
+    }
+
+    fn write<W: Write>(&self, writer: &mut StreamWriter<W>) -> Result<()> {
+        let mut pos = 0;
+        for &(samples, len) in &self.parts {
+            writer.write_frame(&self.bytes[pos..pos + len], samples)?;
+            pos += len;
+        }
+        Ok(())
+    }
+
+    /// `--verify`: decodes each frame and compares it with the block's input (`input` starts at sample `first`;
+    /// `number` is the first frame's header number, `variable` whether further frames count samples).
+    fn verify(
+        &self,
+        input: &[&[i32]],
+        stream: flac_core::decode::StreamFormat,
+        number: u64,
+        variable: bool,
+    ) -> Result<()> {
+        let (mut pos, mut offset) = (0, 0usize);
+        for (k, &(samples, len)) in self.parts.iter().enumerate() {
+            let slices: Vec<&[i32]> = input.iter().map(|c| &c[offset..offset + samples as usize]).collect();
+            let n = if variable { number + offset as u64 } else { number + k as u64 };
+            verify_frame(&self.bytes[pos..pos + len], &slices, stream, n)?;
+            pos += len;
+            offset += samples as usize;
+        }
+        Ok(())
+    }
 }
 
 /// Deinterleaved samples of one batch; buffers are recycled between the reader and the encoder.
@@ -408,7 +453,7 @@ impl Pipeline {
         progress: Progress,
     ) -> Result<()> {
         let encoders = self.encoders();
-        let mut outputs: Vec<Vec<u8>> = Vec::new();
+        let mut outputs: Vec<BlockOut> = Vec::new();
         let mut frame_number = 0u64;
         for batch in batches {
             frame_number += self.encode_cpu_batch(&encoders, &batch, frame_number, &mut outputs, writer)?;
@@ -431,16 +476,15 @@ impl Pipeline {
         encoders: &[Mutex<FrameEncoder>],
         batch: &Batch,
         first_frame: u64,
-        outputs: &mut Vec<Vec<u8>>,
+        outputs: &mut Vec<BlockOut>,
         writer: &mut StreamWriter<W>,
     ) -> Result<u64> {
         let bs = self.cfg.block_size;
         let got = batch.samples;
         let frames = got.div_ceil(bs);
         self.encode_cpu_frames(encoders, batch, 0, frames, first_frame, outputs)?;
-        for (i, out) in outputs[..frames].iter().enumerate() {
-            let len = (got - i * bs).min(bs);
-            writer.write_frame(out, len as u32)?;
+        for out in &outputs[..frames] {
+            out.write(writer)?;
         }
         self.usage.cpu_frames += frames as u64;
         Ok(frames as u64)
@@ -455,15 +499,16 @@ impl Pipeline {
         from: usize,
         count: usize,
         first_number: u64,
-        outputs: &mut Vec<Vec<u8>>,
+        outputs: &mut Vec<BlockOut>,
     ) -> Result<()> {
         let bs = self.cfg.block_size;
         let frame_format = self.frame_format();
         let got = batch.samples;
-        outputs.resize_with(count.max(outputs.len()), Vec::new);
+        outputs.resize_with(count.max(outputs.len()), BlockOut::default);
         let channels = &batch.channels;
         let stream = self.stream_format();
         let verify = self.verify;
+        let variable = self.cfg.variable_blocks > 0;
         self.pool.install(|| {
             outputs[..count].par_iter_mut().enumerate().try_for_each(|(i, out)| {
                 let thread = rayon::current_thread_index().expect("inside the pool");
@@ -472,9 +517,15 @@ impl Pipeline {
                 let e = (s + bs).min(got);
                 let slices: Vec<&[i32]> = channels.iter().map(|c| &c[s..e]).collect();
                 out.clear();
-                let number = first_number + i as u64;
-                enc.encode(&slices, frame_format, number, out);
-                if verify { verify_frame(out, &slices, stream, number) } else { Ok(()) }
+                // Every block before this one is full, so its first sample is its index times the block size.
+                let number = if variable { (first_number + i as u64) * bs as u64 } else { first_number + i as u64 };
+                if variable {
+                    enc.encode_split(&slices, frame_format, number, &mut out.bytes, &mut out.parts);
+                } else {
+                    enc.encode(&slices, frame_format, number, &mut out.bytes);
+                    out.parts.push(((e - s) as u32, out.bytes.len()));
+                }
+                if verify { out.verify(&slices, stream, number, variable) } else { Ok(()) }
             })
         })
     }
@@ -615,7 +666,7 @@ impl Pipeline {
             let mut spare_tails = Vec::<Tail>::new();
             let mut in_flight = 0usize;
             let mut frame_number = 0u64;
-            let mut outputs: Vec<Vec<u8>> = Vec::new();
+            let mut outputs: Vec<BlockOut> = Vec::new();
             let mut frames_done = 0u64;
             for batch in batches {
                 if source.is_some() && policy.should_start_gpu(frames_done, total_frames) {
@@ -712,15 +763,14 @@ impl Pipeline {
     /// Writes the CPU-encoded tail of a GPU batch.
     #[cfg(feature = "gpu")]
     fn write_tail<W: Write>(&self, tail: &Tail, writer: &mut StreamWriter<W>) -> Result<()> {
-        let bs = self.cfg.block_size;
-        for (i, out) in tail.outputs[..tail.count].iter().enumerate() {
-            let len = (tail.samples - (tail.from + i) * bs).min(bs);
-            writer.write_frame(out, len as u32)?;
+        for out in &tail.outputs[..tail.count] {
+            out.write(writer)?;
         }
         Ok(())
     }
 
-    /// Lists the candidates of the first `frames` frames of `batch` into `work.plans` (CPU threads).
+    /// Lists the candidates of the first `frames` blocks of `batch` into `work.plans` (CPU threads): one plan per
+    /// block, or with variable blocking one per node of its split tree (`split_nodes`).
     #[cfg(feature = "gpu")]
     fn analyze_batch(
         &self,
@@ -739,15 +789,40 @@ impl Pipeline {
         if self.verify {
             work.input.clone_from(&batch.channels);
         }
-        work.plans.resize_with(frames.max(work.plans.len()), FramePlan::default);
+        // The frames to code of every block (with variable blocking chosen by `FrameEncoder::split_candidates`, as
+        // on the CPU path), then their sample ranges in the batch.
         let channels = &batch.channels;
+        let variable = self.cfg.variable_blocks > 0;
+        work.splits.resize_with(frames.max(work.splits.len()), SplitPlan::default);
+        let batch_start = first_frame * bs as u64;
         self.pool.install(|| {
-            work.plans[..frames].par_iter_mut().enumerate().for_each(|(i, plan)| {
+            work.splits[..frames].par_iter_mut().enumerate().for_each(|(i, split)| {
+                let (s, e) = (i * bs, ((i + 1) * bs).min(got));
+                *split = if variable {
+                    let thread = rayon::current_thread_index().expect("inside the pool");
+                    let mut enc = encoders[thread].lock().expect("encoder lock");
+                    let slices: Vec<&[i32]> = channels.iter().map(|c| &c[s..e]).collect();
+                    enc.split_candidates(&slices, frame_format, batch_start + s as u64)
+                } else {
+                    SplitPlan { nodes: vec![(0, e - s)], tree: true }
+                };
+            });
+        });
+        work.nodes.clear();
+        work.node_starts.clear();
+        for (i, split) in work.splits[..frames].iter().enumerate() {
+            work.node_starts.push(work.nodes.len());
+            work.nodes.extend(split.nodes.iter().map(|&(o, n)| (i * bs + o, n)));
+        }
+        work.node_starts.push(work.nodes.len());
+        work.plan_count = work.nodes.len();
+        work.plans.resize_with(work.plan_count.max(work.plans.len()), FramePlan::default);
+        let nodes = &work.nodes;
+        self.pool.install(|| {
+            work.plans[..nodes.len()].par_iter_mut().zip(nodes).for_each(|(plan, &(s, n))| {
                 let thread = rayon::current_thread_index().expect("inside the pool");
                 let mut enc = encoders[thread].lock().expect("encoder lock");
-                let s = i * bs;
-                let e = (s + bs).min(got);
-                let slices: Vec<&[i32]> = channels.iter().map(|c| &c[s..e]).collect();
+                let slices: Vec<&[i32]> = channels.iter().map(|c| &c[s..s + n]).collect();
                 enc.analyze(&slices, frame_format, plan);
             });
         });
@@ -760,7 +835,7 @@ impl Pipeline {
         &self,
         encoders: &[Mutex<FrameEncoder>],
         work: &GpuWork,
-        outputs: &mut Vec<Vec<u8>>,
+        outputs: &mut Vec<BlockOut>,
         writer: &mut StreamWriter<W>,
         timing: &mut PhaseTiming,
         policy: &mut Policy,
@@ -774,31 +849,47 @@ impl Pipeline {
         let frames = work.frames;
         let stream = self.stream_format();
         let verify = self.verify;
-        outputs.resize_with(frames.max(outputs.len()), Vec::new);
+        outputs.resize_with(frames.max(outputs.len()), BlockOut::default);
+        let variable = self.cfg.variable_blocks > 0;
         self.pool.install(|| {
             outputs[..frames].par_iter_mut().enumerate().try_for_each(|(i, out)| {
                 let thread = rayon::current_thread_index().expect("inside the pool");
                 let mut enc = encoders[thread].lock().expect("encoder lock");
-                let costs: Vec<Option<u64>> = work.results[work.starts[i]..work.starts[i + 1]]
-                    .iter()
-                    .map(|&r| (r != flac_gpu::NOT_ENCODABLE).then_some(r))
-                    .collect();
+                let block_start = i * bs;
+                // Header numbers: the sample number in the stream (variable blocking; the batch starts at block
+                // `first_frame`, and every earlier block is full) or the frame number.
+                let batch_start = work.first_frame * bs as u64;
+                let number_of =
+                    |sample: usize| if variable { batch_start + sample as u64 } else { work.first_frame + i as u64 };
+                // Every node of the block's split tree, coded from its evaluated sizes.
+                let nodes = work.node_starts[i]..work.node_starts[i + 1];
+                let mut coded: Vec<Vec<u8>> = Vec::with_capacity(nodes.len());
+                for p in nodes.clone() {
+                    let costs: Vec<Option<u64>> = work.results[work.starts[p]..work.starts[p + 1]]
+                        .iter()
+                        .map(|&r| (r != flac_gpu::NOT_ENCODABLE).then_some(r))
+                        .collect();
+                    let mut bytes = Vec::new();
+                    enc.finish(&work.plans[p], &costs, frame_format, number_of(work.nodes[p].0), &mut bytes);
+                    coded.push(bytes);
+                }
                 out.clear();
-                let number = work.first_frame + i as u64;
-                enc.finish(&work.plans[i], &costs, frame_format, number, out);
+                let sizes: Vec<usize> = coded.iter().map(Vec::len).collect();
+                for k in work.splits[i].choose(&sizes) {
+                    out.bytes.extend_from_slice(&coded[k]);
+                    out.parts.push((work.nodes[nodes.start + k].1 as u32, coded[k].len()));
+                }
                 if !verify {
                     return Ok(());
                 }
-                let s = i * bs;
-                let e = (s + bs).min(work.samples_in_batch);
-                let slices: Vec<&[i32]> = work.input.iter().map(|c| &c[s..e]).collect();
-                verify_frame(out, &slices, stream, number)
+                let e = (block_start + bs).min(work.samples_in_batch);
+                let slices: Vec<&[i32]> = work.input.iter().map(|c| &c[block_start..e]).collect();
+                out.verify(&slices, stream, number_of(block_start), variable)
             })
         })?;
         let t1 = Instant::now();
-        for (i, out) in outputs[..frames].iter().enumerate() {
-            let len = (work.samples_in_batch - i * bs).min(bs);
-            writer.write_frame(out, len as u32)?;
+        for out in &outputs[..frames] {
+            out.write(writer)?;
         }
         timing.phases[2] += work.gpu_time;
         timing.phases[3] += t1 - t0;
@@ -838,7 +929,7 @@ struct InFlight {
 #[cfg(feature = "gpu")]
 #[derive(Default)]
 struct Tail {
-    outputs: Vec<Vec<u8>>,
+    outputs: Vec<BlockOut>,
     from: usize,
     count: usize,
     samples: usize,
@@ -848,8 +939,16 @@ struct Tail {
 #[cfg(feature = "gpu")]
 #[derive(Default)]
 struct GpuWork {
+    /// One plan per block, or per node of each block's split tree with variable blocking.
     plans: Vec<FramePlan>,
+    plan_count: usize,
+    /// Blocks in the batch; `node_starts[i]..node_starts[i + 1]` are block `i`'s plans, `nodes[p]` the
+    /// `(first sample in the batch, length)` of plan `p`.
     frames: usize,
+    node_starts: Vec<usize>,
+    nodes: Vec<(usize, usize)>,
+    /// Per block, how its frames were chosen (decides between them after evaluation).
+    splits: Vec<SplitPlan>,
     samples_in_batch: usize,
     first_frame: u64,
     /// Signals of all candidates, concatenated.
@@ -878,7 +977,7 @@ impl GpuWork {
         self.jobs.clear();
         self.starts.clear();
         self.error = None;
-        let plans = &self.plans[..self.frames];
+        let plans = &self.plans[..self.plan_count];
         // Sample range of each frame in `samples`.
         self.offsets.clear();
         let mut total = 0usize;
@@ -898,9 +997,9 @@ impl GpuWork {
             regions.push(region);
             rest = tail;
         }
-        self.frame_jobs.resize_with(self.frames.max(self.frame_jobs.len()), Default::default);
+        self.frame_jobs.resize_with(self.plan_count.max(self.frame_jobs.len()), Default::default);
         let offsets = &self.offsets;
-        self.frame_jobs[..self.frames].par_iter_mut().zip(regions).enumerate().try_for_each(
+        self.frame_jobs[..self.plan_count].par_iter_mut().zip(regions).enumerate().try_for_each(
             |(i, (list, region))| {
                 list.clear();
                 let mut offset = offsets[i];
@@ -920,7 +1019,7 @@ impl GpuWork {
                 Ok::<(), Error>(())
             },
         )?;
-        for list in &self.frame_jobs[..self.frames] {
+        for list in &self.frame_jobs[..self.plan_count] {
             self.starts.push(self.jobs.len());
             self.jobs.append(list).map_err(|e| Error::Gpu(e.0))?;
         }

@@ -6,6 +6,9 @@
 //! channel counts and lengths). They are built from integer noise and `flac_core`'s deterministic cosine, so they
 //! are bit-identical everywhere. The checksum covers the audio frames only (the vendor string carries the version).
 //!
+//! Real recordings under `app/tests/data` (freely licensed, see `app/tests/data/README.md`) are encoded the same way,
+//! straight from their FLAC files.
+//!
 //! `app/tests/golden.txt` holds the expected MD5 of every input and output; set FLACGPU_UPDATE_GOLDEN=1 to rewrite
 //! it after an intended change of the bitstream.
 
@@ -31,8 +34,20 @@ struct Case {
 }
 
 /// Encoder settings checked for every case.
-const SETTINGS: [&[&str]; 7] =
-    [&["-0"], &["-3"], &["-5"], &["-8"], &["-11", "--lax"], &["-8", "--fast"], &["-5", "-b", "1152"]];
+const SETTINGS: [&[&str]; 9] = [
+    &["-0"],
+    &["-3"],
+    &["-5"],
+    &["-8"],
+    &["-11", "--lax"],
+    &["-8", "--fast"],
+    &["-5", "-b", "1152"],
+    &["-5", "--variable-blocksize"],
+    &["-8", "--variable-blocksize"],
+];
+
+/// Real recordings in `app/tests/data`: case name and file.
+const RECORDINGS: [(&str, &str); 1] = [("woodmetal", "wood-metal-sequence.flac")];
 
 fn golden_file() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("golden.txt")
@@ -199,27 +214,39 @@ fn pcm_md5(samples: &[i32]) -> String {
     hex(h.finalize())
 }
 
+/// Encodes `input` with every setting and records the frame checksums under `name`.
+fn encode_all(name: &str, input: &Path, tag: &str, backend: Option<&str>, out: &mut BTreeMap<String, String>) {
+    for settings in SETTINGS {
+        let flac = work_dir().join(format!("golden-{tag}-{name}.flac"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_flacgpu"));
+        cmd.arg(input).arg("-o").arg(&flac).args(["-f", "-q", "--no-fsync"]).args(settings);
+        cmd.args(["--backend", backend.unwrap_or("cpu")]);
+        let status = cmd.status().unwrap();
+        assert!(status.success(), "{name} {settings:?}: encoder failed");
+        out.insert(format!("{name} {}", settings.join(" ")), frames_md5(&flac));
+    }
+}
+
 /// Every checksum, keyed "case input" and "case <settings>[ backend]".
 fn checksums(backend: Option<&str>) -> BTreeMap<String, String> {
     let dir = work_dir();
     let mut out = BTreeMap::new();
+    // Own file names per backend: the CPU and GPU tests run at the same time.
+    let tag = backend.unwrap_or("cpu");
     for case in corpus() {
-        // Own file names per backend: the CPU and GPU tests run at the same time.
-        let tag = backend.unwrap_or("cpu");
         let wav = dir.join(format!("golden-{tag}-{}.wav", case.name));
         write_wav(&wav, case.rate, case.channels, case.container, case.bits, &case.samples);
         if backend.is_none() {
             out.insert(format!("{} input", case.name), pcm_md5(&case.samples));
         }
-        for settings in SETTINGS {
-            let flac = dir.join(format!("golden-{tag}-{}.flac", case.name));
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_flacgpu"));
-            cmd.arg(&wav).arg("-o").arg(&flac).args(["-f", "-q", "--no-fsync"]).args(settings);
-            cmd.args(["--backend", backend.unwrap_or("cpu")]);
-            let status = cmd.status().unwrap();
-            assert!(status.success(), "{} {settings:?}: encoder failed", case.name);
-            out.insert(format!("{} {}", case.name, settings.join(" ")), frames_md5(&flac));
+        encode_all(case.name, &wav, tag, backend, &mut out);
+    }
+    for (name, file) in RECORDINGS {
+        let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join(file);
+        if backend.is_none() {
+            out.insert(format!("{name} input"), hex(Md5::digest(std::fs::read(&input).unwrap())));
         }
+        encode_all(name, &input, tag, backend, &mut out);
     }
     out
 }

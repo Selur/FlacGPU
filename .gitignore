@@ -4,6 +4,7 @@
 *.wav
 !/tests/audio/**/*.flac
 !/tests/audio/**/*.wav
+!/app/tests/data/*.flac
 /dist/
 /local/
 __pycache__/

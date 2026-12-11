@@ -45,6 +45,12 @@ pub struct EncoderConfig {
     pub max_partition_order: u32,
     /// Exact Rice cost for every partition order instead of only for the estimated best one.
     pub exact_partition_search: bool,
+    /// Variable blocking: each block of `block_size` may be split into halves up to this many times (0: fixed
+    /// blocking). The split with the fewest bytes wins.
+    pub variable_blocks: u32,
+    /// Variable blocking: level of the cheaper encoder that chooses the split (`None`: every split is coded in
+    /// full). Set from `SPLIT_SCOUT_LEVEL` for higher levels.
+    pub split_scout: Option<u8>,
 }
 
 /// Default block size in samples.
@@ -53,6 +59,10 @@ pub const DEFAULT_BLOCK_SIZE: usize = 4096;
 pub const MAX_LEVEL: u8 = 11;
 /// Default compression level.
 pub const DEFAULT_LEVEL: u8 = 8;
+/// Variable blocking above this level lets an encoder of this level choose the split.
+pub const SPLIT_SCOUT_LEVEL: u8 = 3;
+/// Smallest block a variable-blocking split may produce.
+pub const MIN_SPLIT_BLOCK: usize = 64;
 /// LPC orders per window evaluated with `make_fast`.
 const FAST_ORDERS: u8 = 2;
 /// Highest partition order with `make_fast`.
@@ -142,6 +152,8 @@ impl EncoderConfig {
             min_partition_order: 0,
             max_partition_order: SUBSET_MAX_PARTITION_ORDER,
             exact_partition_search: exact,
+            variable_blocks: 0,
+            split_scout: None,
         })
     }
 
@@ -174,6 +186,16 @@ impl EncoderConfig {
         }
         if self.max_partition_order > MAX_PARTITION_ORDER || self.min_partition_order > self.max_partition_order {
             return Err(Error::Unsupported("invalid partition order range".into()));
+        }
+        if self.variable_blocks > 0
+            && (self.variable_blocks > 4
+                || self.block_size % (1 << self.variable_blocks) != 0
+                || self.block_size >> self.variable_blocks < MIN_SPLIT_BLOCK)
+        {
+            return Err(Error::Unsupported(format!(
+                "block size {} cannot be split {} times into blocks of at least {MIN_SPLIT_BLOCK} samples",
+                self.block_size, self.variable_blocks
+            )));
         }
         if lax {
             return Ok(());

@@ -19,11 +19,68 @@ use crate::format::frame::{FrameHeader, write_footer};
 pub struct FrameEncoder {
     cfg: EncoderConfig,
     kernels: &'static dyn DspKernels,
-    windows: Option<WindowSet>,
+    /// Windows per block size seen (variable blocking uses a few); `current` is the one in use.
+    windows: Vec<WindowSet>,
+    current: usize,
     results: Vec<ChannelResult>,
     scratch: ChannelScratch,
     mid: Vec<i32>,
     side: Vec<i32>,
+    /// Variable blocking above the scout level: a cheaper encoder whose sizes choose the split.
+    scout: Option<Box<FrameEncoder>>,
+}
+
+/// Splits a block of `n` samples may take: `cfg.variable_blocks`, or fewer where halves would become odd or
+/// smaller than `MIN_SPLIT_BLOCK` (0 for fixed blocking and for a short last block).
+pub fn split_depth(cfg: &EncoderConfig, n: usize) -> u32 {
+    if n != cfg.block_size {
+        return 0;
+    }
+    let mut depth = 0;
+    while depth < cfg.variable_blocks && n % (2 << depth) == 0 && n >> (depth + 1) >= super::config::MIN_SPLIT_BLOCK {
+        depth += 1;
+    }
+    depth
+}
+
+/// The nodes of a block's split tree as `(offset, length)`, level by level: the block, its halves, their halves;
+/// the children of node `k` are `2k + 1` and `2k + 2`.
+pub fn split_nodes(n: usize, depth: u32) -> Vec<(usize, usize)> {
+    (0..=depth).flat_map(|l| (0..1usize << l).map(move |j| (j * (n >> l), n >> l))).collect()
+}
+
+/// Candidate frames of one block of variable blocking (`FrameEncoder::split_candidates`), `(offset, length)` each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SplitPlan {
+    pub nodes: Vec<(usize, usize)>,
+    /// `nodes` is a whole split tree (`split_nodes`); otherwise it is the whole block followed by the frames of one
+    /// split.
+    pub tree: bool,
+}
+
+impl SplitPlan {
+    /// The nodes to write, in order, given each node's coded size: in a tree, per node its own frame or its halves'
+    /// best codings when those are strictly smaller; otherwise the split's frames when they are strictly smaller
+    /// than the whole block.
+    pub fn choose(&self, sizes: &[usize]) -> Vec<usize> {
+        if !self.tree {
+            let split: usize = sizes[1..].iter().sum();
+            return if sizes.len() > 1 && split < sizes[0] { (1..sizes.len()).collect() } else { vec![0] };
+        }
+        fn best(sizes: &[usize], k: usize) -> (usize, Vec<usize>) {
+            let (left, right) = (2 * k + 1, 2 * k + 2);
+            if right < sizes.len() {
+                let (a, mut l) = best(sizes, left);
+                let (b, r) = best(sizes, right);
+                if a + b < sizes[k] {
+                    l.extend(r);
+                    return (a + b, l);
+                }
+            }
+            (sizes[k], vec![k])
+        }
+        best(sizes, 0).1
+    }
 }
 
 /// Stream parameters every frame repeats in its header.
@@ -68,11 +125,13 @@ impl FrameEncoder {
         Self {
             cfg,
             kernels,
-            windows: None,
+            windows: Vec::new(),
+            current: 0,
             results: Vec::new(),
             scratch: ChannelScratch::default(),
             mid: Vec::new(),
             side: Vec::new(),
+            scout: None,
         }
     }
 
@@ -81,13 +140,21 @@ impl FrameEncoder {
     }
 
     fn prepare_windows(&mut self, n: usize) {
-        if self.windows.as_ref().is_none_or(|w| w.block_size != n) {
-            self.windows = Some(WindowSet::new(&self.cfg, n));
+        match self.windows.iter().position(|w| w.block_size == n) {
+            Some(i) => self.current = i,
+            None => {
+                // A few sizes in turn (variable blocking, a short last block); keep the cache small.
+                if self.windows.len() >= 8 {
+                    self.windows.clear();
+                }
+                self.windows.push(WindowSet::new(&self.cfg, n));
+                self.current = self.windows.len() - 1;
+            }
         }
     }
 
     fn encode_into(&mut self, slot: usize, samples: &[i32], bps: u32) {
-        let windows = self.windows.as_ref().unwrap();
+        let windows = &self.windows[self.current];
         encode_channel(samples, bps, &self.cfg, windows, self.kernels, &mut self.scratch, &mut self.results[slot]);
     }
 
@@ -139,6 +206,70 @@ impl FrameEncoder {
         self.write(n, count, assignment, &order, format, frame_number, out);
     }
 
+    /// Variable blocking: encodes one block (`channels`, starting at sample `first_sample`) as one frame or as the
+    /// frames of a split, whichever is smaller (`split_candidates`, `choose_split`). Appends the frames to `out` and
+    /// `(samples, bytes)` of each to `parts`.
+    pub fn encode_split(
+        &mut self,
+        channels: &[&[i32]],
+        format: FrameFormat,
+        first_sample: u64,
+        out: &mut Vec<u8>,
+        parts: &mut Vec<(u32, usize)>,
+    ) {
+        let plan = self.split_candidates(channels, format, first_sample);
+        let coded: Vec<Vec<u8>> = plan
+            .nodes
+            .iter()
+            .map(|&(o, len)| {
+                let sub: Vec<&[i32]> = channels.iter().map(|c| &c[o..o + len]).collect();
+                let mut bytes = Vec::new();
+                self.encode(&sub, format, first_sample + o as u64, &mut bytes);
+                bytes
+            })
+            .collect();
+        let sizes: Vec<usize> = coded.iter().map(Vec::len).collect();
+        for k in plan.choose(&sizes) {
+            out.extend_from_slice(&coded[k]);
+            parts.push((plan.nodes[k].1 as u32, coded[k].len()));
+        }
+    }
+
+    /// The frames to code in full for one block of variable blocking. Without a scout (levels up to
+    /// `SPLIT_SCOUT_LEVEL`): every node of the split tree. With one: the cheaper scout encoder codes every node, the
+    /// split it finds smallest is kept, and only the whole block and that split's frames are coded in full. Both
+    /// the CPU and the GPU path call this, so they decide alike.
+    pub fn split_candidates(&mut self, channels: &[&[i32]], format: FrameFormat, first_sample: u64) -> SplitPlan {
+        let n = channels[0].len();
+        let depth = split_depth(&self.cfg, n);
+        let tree = split_nodes(n, depth);
+        if depth == 0 || self.cfg.split_scout.is_none() {
+            return SplitPlan { nodes: tree, tree: true };
+        }
+        let (scout_level, block_size, kernels) =
+            (self.cfg.split_scout.expect("checked"), self.cfg.block_size, self.kernels);
+        let scout = self.scout.get_or_insert_with(|| {
+            let mut cfg = EncoderConfig::level(scout_level).expect("valid scout level");
+            cfg.block_size = block_size;
+            Box::new(FrameEncoder::new(cfg, kernels))
+        });
+        let sizes: Vec<usize> = tree
+            .iter()
+            .map(|&(o, len)| {
+                let sub: Vec<&[i32]> = channels.iter().map(|c| &c[o..o + len]).collect();
+                let mut bytes = Vec::new();
+                scout.encode(&sub, format, first_sample + o as u64, &mut bytes);
+                bytes.len()
+            })
+            .collect();
+        let chosen = SplitPlan { nodes: tree.clone(), tree: true }.choose(&sizes);
+        let mut nodes = vec![tree[0]];
+        if chosen != [0] {
+            nodes.extend(chosen.into_iter().map(|k| tree[k]));
+        }
+        SplitPlan { nodes, tree: false }
+    }
+
     /// Lists the candidates of every signal of a frame without evaluating them.
     pub fn analyze(&mut self, channels: &[&[i32]], format: FrameFormat, plan: &mut FramePlan) {
         let n = channels[0].len();
@@ -152,7 +283,7 @@ impl FrameEncoder {
         plan.active.clear();
         let slots = if stereo_mode == StereoSearch::Independent { count } else { 4 };
         plan.slots.resize_with(slots, ChannelPlan::default);
-        let windows = self.windows.as_ref().unwrap();
+        let windows = &self.windows[self.current];
         let mut run = |slot: usize, samples: &[i32], width: u32, plan: &mut FramePlan| {
             analyze_channel(samples, width, &self.cfg, windows, self.kernels, &mut self.scratch, &mut plan.slots[slot]);
             plan.active.push(slot);
@@ -251,6 +382,7 @@ impl FrameEncoder {
             bits_per_sample: format.bits_per_sample,
             assignment,
             frame_number,
+            variable: self.cfg.variable_blocks > 0,
         }
         .write(&mut w);
         for &slot in order {
@@ -303,6 +435,51 @@ mod tests {
                     assert_eq!(a, b, "level {level} n {n} channels {chans}");
                 }
             }
+        }
+    }
+
+    /// Variable blocking: the chosen split decodes to the input, numbers frames by sample, is never larger than
+    /// the single frame, and splits only where that is strictly smaller.
+    #[test]
+    fn split_frames_decode_and_never_grow() {
+        use crate::decode::{StreamFormat, decode_frame};
+        let format = FrameFormat { sample_rate: 44100, bits_per_sample: 16 };
+        let stream = StreamFormat { sample_rate: 44100, channels: 2, bits_per_sample: 16 };
+        for scout in [None, Some(super::super::config::SPLIT_SCOUT_LEVEL)] {
+            let mut cfg = EncoderConfig::level(5).unwrap();
+            cfg.variable_blocks = 2;
+            cfg.split_scout = scout;
+            let mut enc = FrameEncoder::new(cfg.clone(), &ScalarKernels);
+            let mut fixed = FrameEncoder::new(EncoderConfig::level(5).unwrap(), &ScalarKernels);
+            // A quiet start and a loud end: halves pay off.
+            let mut l = signal(1, 4096, 30.0);
+            let mut r = signal(2, 4096, 30.0);
+            for (i, (a, b)) in l.iter_mut().zip(r.iter_mut()).enumerate().skip(2048) {
+                *a = (*a * 400).clamp(-32768, 32767) + (i % 7) as i32;
+                *b = (*b * 300).clamp(-32768, 32767);
+            }
+            let first = 3 * 4096;
+            let (mut out, mut parts) = (Vec::new(), Vec::new());
+            enc.encode_split(&[&l, &r], format, first, &mut out, &mut parts);
+            let mut whole = Vec::new();
+            fixed.encode(&[&l, &r], format, 3, &mut whole);
+            assert!(out.len() <= whole.len() + 1, "{scout:?}: split {} bytes, single frame {}", out.len(), whole.len());
+            assert!(parts.len() > 1, "{scout:?}: the loud second half should be split off: {parts:?}");
+            assert_eq!(parts.iter().map(|p| p.0 as usize).sum::<usize>(), 4096);
+            let (mut pos, mut sample) = (0usize, first);
+            for &(n, len) in &parts {
+                let frame = decode_frame(&out[pos..pos + len], stream).unwrap();
+                assert!(frame.variable_blocking);
+                assert_eq!((frame.number, frame.length, frame.channels[0].len()), (sample, len, n as usize));
+                let at = (sample - first) as usize;
+                assert_eq!(frame.channels[0], l[at..at + n as usize]);
+                assert_eq!(frame.channels[1], r[at..at + n as usize]);
+                pos += len;
+                sample += n as u64;
+            }
+            // A short last block is never split.
+            assert_eq!(split_depth(&cfg, 1000), 0);
+            assert_eq!(split_depth(&cfg, 4096), 2);
         }
     }
 }

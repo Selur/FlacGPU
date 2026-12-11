@@ -182,8 +182,9 @@ fn roundtrip_all_levels() {
         }
         sizes.push(run_case(&case, 11, &["--lax"]));
         sizes.push(run_case(&case, 8, &["--fast"]));
+        sizes.push(run_case(&case, 8, &["--variable-blocksize"]));
         sizes.push(run_case(&case, 11, &["--lax", "--fast"]));
-        eprintln!("{:>14}: sizes L0/3/5/8/11, L8/11 fast = {sizes:?}", case.name);
+        eprintln!("{:>14}: sizes L0/3/5/8/11, L8/11 fast, L8 variable = {sizes:?}", case.name);
     }
 }
 
@@ -214,6 +215,7 @@ fn roundtrip_gpu() {
             }
             run_case(&case, 11, &["--lax", "--backend", backend]);
             run_case(&case, 8, &["--fast", "--backend", backend]);
+            run_case(&case, 8, &["--variable-blocksize", "--backend", backend]);
         }
     }
 }
