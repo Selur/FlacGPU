@@ -330,14 +330,14 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "flac-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "flac-cpu"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "criterion",
  "flac-core",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "flac-gpu"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "flac-core",
  "objc2",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "flac-io"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "flac-core",
  "rayon",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "flac-runtime"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "flac-core",
  "flac-cpu",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "flacgpu"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",
