@@ -122,7 +122,7 @@ pub fn encode(
 
     let (samples, frames, output_bytes) = match output {
         Output::Stdout => {
-            let mut writer = StreamWriter::new(BufWriter::with_capacity(1 << 20, std::io::stdout().lock()), &params)?;
+            let mut writer = StreamWriter::new(BufWriter::with_capacity(1 << 20, std::io::stdout()), &params)?;
             pipeline.run(source.as_mut(), &mut writer, total, progress)?;
             let (s, b) = (writer.samples_written(), writer.bytes_written());
             writer.finish()?;
@@ -342,6 +342,35 @@ impl BlockOut {
     }
 }
 
+/// The encoder's end of the writer thread: the frames of each batch go there in order, written while the next batch
+/// is encoded, and their buffers come back for reuse.
+struct FrameSink {
+    to_writer: mpsc::SyncSender<(Vec<BlockOut>, usize)>,
+    recycled: mpsc::Receiver<Vec<BlockOut>>,
+    /// Samples written so far (for progress).
+    written: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl FrameSink {
+    /// A buffer for the next batch's frames: a returned one if available.
+    fn buffer(&self) -> Vec<BlockOut> {
+        self.recycled.try_recv().unwrap_or_default()
+    }
+
+    /// Queues `outputs[..count]` for writing, after everything sent before.
+    fn send(&self, outputs: Vec<BlockOut>, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        // A closed channel means the writer failed; its own error is reported when it is joined.
+        self.to_writer.send((outputs, count)).map_err(|_| Error::Io(std::io::Error::other("writer stopped")))
+    }
+
+    fn samples_written(&self) -> u64 {
+        self.written.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Deinterleaved samples of one batch; buffers are recycled between the reader and the encoder.
 #[derive(Default)]
 struct Batch {
@@ -357,7 +386,7 @@ impl Pipeline {
     /// batch.
     ///
     /// MD5 is serial and the slowest step at low levels; on its own thread it overlaps with reading and encoding.
-    fn run<W: Write>(
+    fn run<W: Write + Send>(
         &mut self,
         source: &mut dyn PcmSource,
         writer: &mut StreamWriter<W>,
@@ -378,6 +407,22 @@ impl Pipeline {
         }
 
         let (read_result, encode_result) = std::thread::scope(|scope| {
+            // Frames are written on their own thread while the next batch is encoded; at most two batches wait.
+            let (to_writer, writer_in) = mpsc::sync_channel::<(Vec<BlockOut>, usize)>(2);
+            let (writer_back, recycled) = mpsc::channel::<Vec<BlockOut>>();
+            let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let written_by_writer = written.clone();
+            let writer_thread = scope.spawn(move || -> Result<()> {
+                for (outputs, count) in writer_in {
+                    for out in &outputs[..count] {
+                        out.write(writer)?;
+                    }
+                    written_by_writer.store(writer.samples_written(), std::sync::atomic::Ordering::Relaxed);
+                    let _ = writer_back.send(outputs);
+                }
+                Ok(())
+            });
+            let sink = FrameSink { to_writer, recycled, written };
             // MD5 input bytes travel to the hasher and back for reuse.
             let (to_hasher, hasher_in) = mpsc::sync_channel::<Vec<u8>>(2);
             let (hash_back, hashed) = mpsc::channel::<Vec<u8>>();
@@ -427,16 +472,20 @@ impl Pipeline {
                 Ok(())
             });
             let encode_result = match std::mem::replace(&mut self.engine, Engine::Cpu) {
-                Engine::Cpu => self.encode_batches(from_reader, to_reader, writer, total, progress),
+                Engine::Cpu => self.encode_batches(from_reader, to_reader, &sink, total, progress),
                 #[cfg(feature = "gpu")]
                 Engine::Gpu(gpu) => {
-                    self.encode_batches_gpu(GpuSource::Ready(gpu), from_reader, to_reader, writer, total, progress)
+                    self.encode_batches_gpu(GpuSource::Ready(gpu), from_reader, to_reader, &sink, total, progress)
                 }
                 #[cfg(feature = "gpu")]
                 Engine::Adaptive(device) => {
-                    self.encode_batches_gpu(GpuSource::Lazy(device), from_reader, to_reader, writer, total, progress)
+                    self.encode_batches_gpu(GpuSource::Lazy(device), from_reader, to_reader, &sink, total, progress)
                 }
             };
+            // Closing the channel ends the writer once everything queued is written; its error comes first.
+            drop(sink);
+            let write_result = writer_thread.join().expect("writer thread panicked");
+            let encode_result = write_result.and(encode_result);
             let read_result = reader.join().expect("reader thread panicked");
             let md5 = hasher.join().expect("hasher thread panicked");
             (read_result.map(|()| md5), encode_result)
@@ -446,21 +495,20 @@ impl Pipeline {
     }
 
     /// Encodes batches as they arrive and writes their frames in order.
-    fn encode_batches<W: Write>(
+    fn encode_batches(
         &mut self,
         batches: mpsc::Receiver<Batch>,
         recycle: mpsc::Sender<Batch>,
-        writer: &mut StreamWriter<W>,
+        sink: &FrameSink,
         total: Option<u64>,
         progress: Progress,
     ) -> Result<()> {
         let encoders = self.encoders();
-        let mut outputs: Vec<BlockOut> = Vec::new();
         let mut frame_number = 0u64;
         for batch in batches {
-            frame_number += self.encode_cpu_batch(&encoders, &batch, frame_number, &mut outputs, writer)?;
+            frame_number += self.encode_cpu_batch(&encoders, &batch, frame_number, sink)?;
             let _ = recycle.send(batch);
-            progress(writer.samples_written(), total);
+            progress(sink.samples_written(), total);
         }
         Ok(())
     }
@@ -473,21 +521,19 @@ impl Pipeline {
     }
 
     /// Encodes one batch entirely on the CPU threads and writes it; returns its frame count.
-    fn encode_cpu_batch<W: Write>(
+    fn encode_cpu_batch(
         &mut self,
         encoders: &[Mutex<FrameEncoder>],
         batch: &Batch,
         first_frame: u64,
-        outputs: &mut Vec<BlockOut>,
-        writer: &mut StreamWriter<W>,
+        sink: &FrameSink,
     ) -> Result<u64> {
         let bs = self.cfg.block_size;
         let got = batch.samples;
         let frames = got.div_ceil(bs);
-        self.encode_cpu_frames(encoders, batch, 0, frames, first_frame, outputs)?;
-        for out in &outputs[..frames] {
-            out.write(writer)?;
-        }
+        let mut outputs = sink.buffer();
+        self.encode_cpu_frames(encoders, batch, 0, frames, first_frame, &mut outputs)?;
+        sink.send(outputs, frames)?;
         self.usage.cpu_frames += frames as u64;
         Ok(frames as u64)
     }
@@ -536,12 +582,12 @@ impl Pipeline {
     /// candidate of batch k in one submission. With a pending GPU (adaptive mode) batches go to the CPU path
     /// until the device is ready, and afterwards to whichever path measures faster.
     #[cfg(feature = "gpu")]
-    fn encode_batches_gpu<W: Write>(
+    fn encode_batches_gpu(
         &mut self,
         source: GpuSource,
         batches: mpsc::Receiver<Batch>,
         recycle: mpsc::Sender<Batch>,
-        writer: &mut StreamWriter<W>,
+        sink: &FrameSink,
         total: Option<u64>,
         progress: Progress,
     ) -> Result<()> {
@@ -668,7 +714,6 @@ impl Pipeline {
             let mut spare_tails = Vec::<Tail>::new();
             let mut in_flight = 0usize;
             let mut frame_number = 0u64;
-            let mut outputs: Vec<BlockOut> = Vec::new();
             let mut frames_done = 0u64;
             for batch in batches {
                 if source.is_some() && policy.should_start_gpu(frames_done, total_frames) {
@@ -705,6 +750,9 @@ impl Pipeline {
                     let mut t = spare_tails.pop().unwrap_or_default();
                     (t.from, t.count, t.samples) = (gpu_frames, tail, batch.samples);
                     if tail > 0 {
+                        if t.outputs.is_empty() {
+                            t.outputs = sink.buffer();
+                        }
                         let start = Instant::now();
                         self.encode_cpu_frames(&encoders, &batch, gpu_frames, tail, tail_number, &mut t.outputs)?;
                         // Fewer frames than threads take as long as one round of all threads: count it as
@@ -718,12 +766,12 @@ impl Pipeline {
                     if in_flight == 2 {
                         let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
                         in_flight -= 1;
-                        self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing, &mut policy)?;
-                        let t = tails.pop_front().expect("a tail per GPU batch");
-                        self.write_tail(&t, writer)?;
+                        self.finish_batch(&encoders, &done, sink, &mut timing, &mut policy)?;
+                        let mut t = tails.pop_front().expect("a tail per GPU batch");
+                        self.write_tail(&mut t, sink)?;
                         spare_tails.push(t);
                         main_bound.store(policy.host_bound(), std::sync::atomic::Ordering::Relaxed);
-                        progress(writer.samples_written(), total);
+                        progress(sink.samples_written(), total);
                         spare.push(done);
                     }
                 } else {
@@ -731,27 +779,27 @@ impl Pipeline {
                     while in_flight > 0 {
                         let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
                         in_flight -= 1;
-                        self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing, &mut policy)?;
-                        let t = tails.pop_front().expect("a tail per GPU batch");
-                        self.write_tail(&t, writer)?;
+                        self.finish_batch(&encoders, &done, sink, &mut timing, &mut policy)?;
+                        let mut t = tails.pop_front().expect("a tail per GPU batch");
+                        self.write_tail(&mut t, sink)?;
                         spare_tails.push(t);
                         spare.push(done);
                     }
                     let start = Instant::now();
-                    frame_number += self.encode_cpu_batch(&encoders, &batch, frame_number, &mut outputs, writer)?;
+                    frame_number += self.encode_cpu_batch(&encoders, &batch, frame_number, sink)?;
                     let _ = recycle.send(batch);
-                    progress(writer.samples_written(), total);
+                    progress(sink.samples_written(), total);
                     policy.record_cpu(batch_frames, start.elapsed());
                 }
             }
             drop(to_gpu);
             for _ in 0..in_flight {
                 let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
-                self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing, &mut policy)?;
-                let t = tails.pop_front().expect("a tail per GPU batch");
-                self.write_tail(&t, writer)?;
+                self.finish_batch(&encoders, &done, sink, &mut timing, &mut policy)?;
+                let mut t = tails.pop_front().expect("a tail per GPU batch");
+                self.write_tail(&mut t, sink)?;
                 spare_tails.push(t);
-                progress(writer.samples_written(), total);
+                progress(sink.samples_written(), total);
             }
             Ok::<(), Error>(())
         })?;
@@ -762,13 +810,10 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Writes the CPU-encoded tail of a GPU batch.
+    /// Queues the CPU-encoded tail of a GPU batch for writing (its buffer goes to the writer).
     #[cfg(feature = "gpu")]
-    fn write_tail<W: Write>(&self, tail: &Tail, writer: &mut StreamWriter<W>) -> Result<()> {
-        for out in &tail.outputs[..tail.count] {
-            out.write(writer)?;
-        }
-        Ok(())
+    fn write_tail(&self, tail: &mut Tail, sink: &FrameSink) -> Result<()> {
+        sink.send(std::mem::take(&mut tail.outputs), tail.count)
     }
 
     /// Lists the candidates of the first `frames` blocks of `batch` into `work.plans` (CPU threads): one plan per
@@ -833,12 +878,11 @@ impl Pipeline {
     /// Selects and writes the frames of an evaluated batch (CPU threads, then in order to `writer`) and records
     /// the batch's cost in `policy`.
     #[cfg(feature = "gpu")]
-    fn finish_batch<W: Write>(
+    fn finish_batch(
         &self,
         encoders: &[Mutex<FrameEncoder>],
         work: &GpuWork,
-        outputs: &mut Vec<BlockOut>,
-        writer: &mut StreamWriter<W>,
+        sink: &FrameSink,
         timing: &mut PhaseTiming,
         policy: &mut Policy,
     ) -> Result<()> {
@@ -851,6 +895,7 @@ impl Pipeline {
         let frames = work.frames;
         let stream = self.stream_format();
         let verify = self.verify;
+        let mut outputs = sink.buffer();
         outputs.resize_with(frames.max(outputs.len()), BlockOut::default);
         let variable = self.cfg.variable_blocks > 0;
         self.pool.install(|| {
@@ -890,9 +935,7 @@ impl Pipeline {
             })
         })?;
         let t1 = Instant::now();
-        for out in &outputs[..frames] {
-            out.write(writer)?;
-        }
+        sink.send(outputs, frames)?;
         timing.phases[2] += work.gpu_time;
         timing.phases[3] += t1 - t0;
         timing.phases[4] += t1.elapsed();
