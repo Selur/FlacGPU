@@ -182,8 +182,15 @@ impl OpenClEvaluator {
         };
         let max_alloc = device.max_mem_alloc_size().map_err(err("querying device"))?;
         let context = Context::from_device(&device).map_err(err("creating context"))?;
-        let program = Program::create_and_build_from_source(&context, &source(work_group), "-cl-std=CL1.2")
-            .map_err(|log| GpuError(format!("building OpenCL program on {}: {log}", info.name)))?;
+        // NVIDIA: warp shuffles via inline PTX for the per-order sums (2026-12-11: -12 % kernel time at level 8 on an
+        // RTX 4080, same results); any driver that rejects them gets the portable kernel.
+        let nvidia = info.vendor.to_ascii_uppercase().contains("NVIDIA");
+        let build = |options: &str| Program::create_and_build_from_source(&context, &source(work_group), options);
+        let program = match nvidia.then(|| build("-cl-std=CL1.2 -DNVIDIA_SHUFFLE")) {
+            Some(Ok(program)) => program,
+            _ => build("-cl-std=CL1.2")
+                .map_err(|log| GpuError(format!("building OpenCL program on {}: {log}", info.name)))?,
+        };
         let kernel = Kernel::create(&program, "evaluate").map_err(err("creating kernel"))?;
         Ok(Self {
             info,

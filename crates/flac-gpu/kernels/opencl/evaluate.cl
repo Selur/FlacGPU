@@ -9,6 +9,17 @@
 #define BARRIER_LOCAL() barrier(CLK_LOCAL_MEM_FENCE)
 #define BARRIER_ALL() barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)
 
+#ifdef NVIDIA_SHUFFLE
+// NVIDIA: work-items lid, lid + 1, ... of an aligned block of 32 form one warp; shuffle via inline PTX.
+#define SIMD_WIDTH 32
+static inline uint shfl_down_u32(uint value, uint delta) {
+    uint r;
+    asm volatile("shfl.sync.down.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(r) : "r"(value), "r"(delta));
+    return r;
+}
+#define SHUFFLE_DOWN_U32(value, delta) shfl_down_u32((uint)(value), (uint)(delta))
+#endif
+
 #include_body
 
 __kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
