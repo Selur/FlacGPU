@@ -240,7 +240,9 @@ fn roundtrip_all_levels() {
             sizes.push(run_case(&case, level, &[]));
         }
         sizes.push(run_case(&case, 11, &["--lax"]));
-        eprintln!("{:>14}: sizes L0/3/5/8/11 = {sizes:?}", case.name);
+        sizes.push(run_case(&case, 8, &["--fast"]));
+        sizes.push(run_case(&case, 11, &["--lax", "--fast"]));
+        eprintln!("{:>14}: sizes L0/3/5/8/11, L8/11 fast = {sizes:?}", case.name);
     }
 }
 
@@ -281,6 +283,7 @@ fn roundtrip_gpu() {
                 run_case(&case, level, &["--backend", backend]);
             }
             run_case(&case, 11, &["--lax", "--backend", backend]);
+            run_case(&case, 8, &["--fast", "--backend", backend]);
         }
     }
 }

@@ -53,6 +53,10 @@ pub const DEFAULT_BLOCK_SIZE: usize = 4096;
 pub const MAX_LEVEL: u8 = 11;
 /// Default compression level.
 pub const DEFAULT_LEVEL: u8 = 8;
+/// LPC orders per window evaluated with `make_fast`.
+const FAST_ORDERS: u8 = 2;
+/// Highest partition order with `make_fast`.
+const FAST_MAX_PARTITION_ORDER: u32 = 6;
 
 impl EncoderConfig {
     /// Preset for compression level 0..=11.
@@ -141,6 +145,19 @@ impl EncoderConfig {
         })
     }
 
+    /// `--fast`: a narrower search with most of the level's compression, at most 2 LPC orders per window, no
+    /// coefficient precision search and partition orders up to 6 (libFLAC's `-r 6`). Windows, maximum LPC order,
+    /// fixed predictors and stereo search stay as the level sets them.
+    pub fn make_fast(&mut self) {
+        self.order_search = match self.order_search {
+            OrderSearch::Estimate(keep) => OrderSearch::Estimate(keep.min(FAST_ORDERS)),
+            OrderSearch::Exhaustive => OrderSearch::Estimate(FAST_ORDERS),
+        };
+        self.precision_search = 0;
+        self.max_partition_order = self.max_partition_order.min(FAST_MAX_PARTITION_ORDER);
+        self.min_partition_order = self.min_partition_order.min(self.max_partition_order);
+    }
+
     /// Checks format limits and, unless `lax`, the streamable subset.
     pub fn validate(&self, sample_rate: u32, lax: bool) -> Result<()> {
         if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&self.block_size) {
@@ -175,5 +192,30 @@ impl EncoderConfig {
             return Err(Error::NotSubset(format!("sample rate {sample_rate} Hz cannot be coded in frame headers")));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_fast_narrows_the_search() {
+        for level in 0..=MAX_LEVEL {
+            let normal = EncoderConfig::level(level).unwrap();
+            let mut fast = normal.clone();
+            fast.make_fast();
+            assert_eq!(fast.precision_search, 0);
+            assert!(fast.max_partition_order <= 6 && fast.min_partition_order <= fast.max_partition_order);
+            match (normal.order_search, fast.order_search) {
+                (OrderSearch::Estimate(n), OrderSearch::Estimate(f)) => assert_eq!(f, n.min(2)),
+                (OrderSearch::Exhaustive, OrderSearch::Estimate(f)) => assert_eq!(f, 2),
+                other => panic!("level {level}: {other:?}"),
+            }
+            assert_eq!(
+                (fast.windows, fast.max_lpc_order, fast.stereo),
+                (normal.windows, normal.max_lpc_order, normal.stereo)
+            );
+        }
     }
 }

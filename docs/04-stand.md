@@ -32,6 +32,8 @@ Phase 0 (Audit), Phase 1 (nativer CPU-Encoder), Phase 2 (CPU-Optimierung: SIMD-K
 
 Stufen 9–11 brauchen bei ≤ 48 kHz `--lax` (LPC-Ordnung > 12).
 
+`--fast` (`EncoderConfig::make_fast`, jede Stufe): höchstens 2 LPC-Ordnungen je Fenster (`Exhaustive` → `Estimate(2)`), keine Präzisionssuche, Partitionsordnung höchstens 6 (wie libFLAC `-r 6`); Fenster, maximale LPC-Ordnung, Fixed-Prädiktoren, Stereo und exakte Partitionssuche bleiben. Ohne `--fast` ändert sich nichts an den Bytes; mit `--fast` sind CPU und GPU bytegleich (Rundlauftests Stufe 8/11, Vergleich 6 Dateien × Stufe 5/8/11 × OpenCL/`auto`/AMD-iGPU). 100-min-Datei (`auto`, MD5, fsync; normal → `--fast`, Größe): Stufe 5 2,30 → 2,23 s (+0,004 %), Stufe 7 2,54 → 2,39 s (+0,04 %), Stufe 8 3,57 → 2,36 s (+0,04 %; mit `--no-fsync` 1,85 s; 497 232 060 B, kleiner als `flac -8` mit 497 386 320 B und FLACCL), Stufe 9 6,29 → 2,55 s (+0,11 %; 0,54 % kleiner als `flac -8`), Stufe 11 47,8 → 3,32 s (+0,14 %); Stufe 8 `--fast` nur CPU 2,86 s (normal ~14 s).
+
 ## Stream und Ein-/Ausgabe
 
 - Metadaten: STREAMINFO, SEEKTABLE (alle 10 s, nur bei Dateiausgabe mit bekannter Länge), VORBIS_COMMENT (Vendor `FlacGPU x.y.z`, ggf. `WAVEFORMATEXTENSIBLE_CHANNEL_MASK`), PADDING (Standard 4096).
@@ -204,13 +206,12 @@ Die exakte Partitionsordnungssuche kostet in Stufe 8 über die Hälfte der Zeit 
 
 ## Offene Punkte (nächste Schritte)
 
-1. `auto` bei wenigen Batches: truehd Stufe 11 auf dem M4 Pro 8,3 s statt 6,6 s (CPU), weil Warten auf die GPU und zwei Messbatches bei nur ~7 Batches zu viel kosten. Ideen: kleinere Batches im adaptiven Modus, GPU-Messung auf einem Teilbatch, CPU und GPU gleichzeitig arbeiten lassen.
-2. Variable Blockgröße (Bewertung in Phase 5: bis −0,36 % allein durch die beste feste Größe je Datei).
-3. GPU-Kernel weiter: Residuenphase (Fenster des Signals im Local Memory, wo der Platz reicht), Gerät-spezifische Work-Group-Größen.
-4. NEON auf dem M4 Pro geprüft (Differenztests, Byteidentität); SVE nicht umgesetzt (Apple hat kein SVE).
-5. MD5 bleibt bei Stufe 0–7 der serielle Boden (läuft jetzt auf eigenem Thread, ~2 s für 1,15 GB); md-5 mit `asm`-Feature (md5-asm, MSVC-Tauglichkeit offen) oder eigenes entrolltes MD5 (~1 GB/s erwartet) prüfen.
-6. `--benchmark`, Prüfung ganzer FLAC-Dateien (`--test`, Decoder und Leser sind da).
-7. Verteilbarer Testkorpus mit Prüfsummen; CI erst nach Anlegen eines GitHub-Remotes aktiv.
-8. Original-CLI-Kompatibilität prüfen (`-b`, `-p`, `--lax`, `--no-md5`, `--no-seektable`, `-f`, `-q` sind vorhanden; `--cpu-rice` entfällt).
-9. FLAC-Eingabe parallel dekodieren (Rahmengrenzen per Sync-Suche + CRC, dann Worker); bei Stufe 0–5 ist der einfädige Decoder der Engpass (2–3× langsamer als WAV-Eingabe).
-10. Tempo gegen libFLAC und FLACCL (100-min-Datei, Stand 2026-12-11): `flac -8 -j 16` 1,7 s; flacgpu Stufe 8 `auto` 3,1–3,55 s (mit/ohne fsync), CPU allein ~14 s (am 2026-12-03: 4,49 s bzw. 18,8 s); FLACCL `-8 --cpu-threads 8` 2,44 s mit 0,37 % größeren Dateien. Der verbleibende Abstand bei Stufe 8 kommt aus der Kandidatenzahl (77 je Kanal gegen ~10 bei libFLAC); schnellere Presets für Stufe 8 (maximale Partitionsordnung 6; libFLAC-ähnliche Suche) ändern den Bitstrom und sind offen (Entscheidung von Selur, 2026-12-03: Stufe 8 bleibt).
+1. Variable Blockgröße (Bewertung in Phase 5: bis −0,36 % allein durch die beste feste Größe je Datei).
+2. GPU-Kernel: gerätespezifische Work-Group-Größen ungeprüft. (Residuenphase: ist nicht ladegebunden, ein Registerfenster brachte nichts; erledigt.)
+3. `--benchmark`, Prüfung ganzer FLAC-Dateien (`--test`, Decoder und Leser sind da).
+4. Verteilbarer Testkorpus mit Prüfsummen (CI läuft, siehe Phase 6).
+5. Original-CLI-Kompatibilität prüfen (`-b`, `-p`, `--lax`, `--no-md5`, `--no-seektable`, `-f`, `-q` sind vorhanden; `--cpu-rice` entfällt).
+6. FLAC-Eingabe parallel dekodieren (Rahmengrenzen per Sync-Suche + CRC, dann Worker); bei Stufe 0–5 ist der einfädige Decoder der Engpass (2–3× langsamer als WAV-Eingabe).
+7. Tempo gegen libFLAC und FLACCL (100-min-Datei, 2026-12-11): `flac -8 -j 16` 1,7 s; flacgpu Stufe 8 `auto` 3,1–3,55 s (mit/ohne fsync), mit `--fast` 1,85–2,36 s bei weiterhin kleineren Dateien; FLACCL `-8 --cpu-threads 8` 2,44 s mit 0,37 % größeren Dateien. Stufe 8 ohne `--fast` bleibt unverändert (Entscheidung von Selur, 2026-12-03), und `--fast` bleibt eine Option, nicht der Standard (Entscheidung von Selur, 2026-12-11).
+
+Erledigt und gestrichen (2026-12-11): `auto` bei wenigen Batches (truehd Stufe 11 auf dem M4 Pro war mit `auto` 8,3 s gegen 6,6 s nur CPU; jetzt 4,42 s gegen 7,46 s, movie Stufe 11 9,40 s gegen 18,42 s); NEON auf dem M4 Pro geprüft, SVE nicht geplant (Apple hat kein SVE); MD5 als serieller Boden untersucht (md-5 erreicht mit ~0,9 GB/s das Tempo von `md5sum`, ein eigenes MD5 brächte ~10 %, läuft auf eigenem Thread).

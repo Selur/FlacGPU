@@ -64,6 +64,10 @@ struct Cli {
     #[arg(long)]
     max_lpc_order: Option<usize>,
 
+    /// Faster, narrower search: at most 2 LPC orders per window, no precision search, partition orders up to 6.
+    #[arg(long)]
+    fast: bool,
+
     /// Padding block size in bytes.
     #[arg(short, long, default_value_t = 4096)]
     padding: u32,
@@ -159,6 +163,7 @@ fn options(cli: &Cli) -> EncodeOptions {
         lax: cli.lax,
         padding: cli.padding,
         md5: !cli.no_md5,
+        fast: cli.fast,
         verify: cli.verify,
         seek_table: !cli.no_seektable,
         fsync: !cli.no_fsync,
@@ -247,12 +252,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     let show_progress = !cli.quiet && std::io::stderr().is_terminal();
     if !cli.quiet {
         eprintln!(
-            "{} | {} Hz, {}-bit, {} ch | level {} | {} threads",
+            "{} | {} Hz, {}-bit, {} ch | level {}{} | {} threads",
             input.display(),
             fmt.sample_rate,
             fmt.bits_per_sample,
             fmt.channels,
             cli.level,
+            if cli.fast { " fast" } else { "" },
             opts.thread_count()
         );
     }

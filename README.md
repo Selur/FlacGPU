@@ -17,11 +17,16 @@ the CPU: with `--backend opencl` or `metal` the GPU evaluates the candidates and
 writes the file, and `auto` hands work to the GPU when that is faster. This helps most at high levels, on a weaker CPU,
 or when the CPU is busy with other work.
 
+`--fast` narrows the search of any level (at most two LPC orders per window, no coefficient precision search,
+partition orders up to 6). With it, `-8 --fast` is in the speed class of multithreaded `flac -8` and still produces
+slightly smaller files; plain `-8` keeps its wider search and its output.
+
 ## Usage
 
 ```
 flacgpu input.wav                     # writes input.flac, level 8
 flacgpu input.wav -o out.flac -5      # compression levels -0 .. -11 (9..11 need --lax at <= 48 kHz)
+flacgpu input.wav -o out.flac -8 --fast  # narrower search: close to flac -8 in speed, still smaller files
 flacgpu - -o out.flac < input.wav     # stdin
 flacgpu input.wav -o - > out.flac     # stdout (no seek table, MD5 left empty)
 flacgpu in.flac -o out.flac --copy-tags  # re-encode FLAC, keeping tags, pictures and cue sheet
@@ -31,7 +36,7 @@ flacgpu --list-devices                # CPU features, kernels, GPU devices
 flacgpu --show-config -8              # effective encoder settings
 ```
 
-Options: `-V/--verify` (decode every frame and compare), `-b/--block-size`, `--max-lpc-order`, `-p/--padding`, `--lax`, `--no-md5`, `--no-seektable`, `--no-fsync` (skip flushing the file to disk before it replaces the target), `--copy-tags` (FLAC input), `-f/--force`, `-q/--quiet`, `--version`, `--threads`, `--backend auto|cpu|opencl|metal|cuda`, `--gpu-device`, `--cpu-optimization auto|scalar|portable|sse41|avx|avx2|avx512`.
+Options: `--fast` (narrower, much faster search), `-V/--verify` (decode every frame and compare), `-b/--block-size`, `--max-lpc-order`, `-p/--padding`, `--lax`, `--no-md5`, `--no-seektable`, `--no-fsync` (skip flushing the file to disk before it replaces the target), `--copy-tags` (FLAC input), `-f/--force`, `-q/--quiet`, `--version`, `--threads`, `--backend auto|cpu|opencl|metal|cuda`, `--gpu-device`, `--cpu-optimization auto|scalar|portable|sse41|avx|avx2|avx512`.
 
 Input: WAV/RF64 (PCM or WAVE_FORMAT_EXTENSIBLE) or FLAC (an ID3v2 tag in front is skipped), 4–24 bits, 1–8 channels.
 FLAC input needs `-o`. Its stored MD5 is checked against the decoded audio unless `--no-md5` is given. Without

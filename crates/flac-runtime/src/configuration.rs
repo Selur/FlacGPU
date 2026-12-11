@@ -25,6 +25,8 @@ pub struct EncodeOptions {
     pub lax: bool,
     pub padding: u32,
     pub md5: bool,
+    /// Narrower search (`EncoderConfig::make_fast`).
+    pub fast: bool,
     /// Decode every frame after encoding and compare it with the input.
     pub verify: bool,
     pub seek_table: bool,
@@ -48,6 +50,7 @@ impl Default for EncodeOptions {
             lax: false,
             padding: 4096,
             md5: true,
+            fast: false,
             verify: false,
             seek_table: true,
             fsync: true,
@@ -74,6 +77,9 @@ impl EncodeOptions {
         cfg.block_size = self.block_size.unwrap_or_else(|| default_block_size(sample_rate));
         if let Some(order) = self.max_lpc_order {
             cfg.max_lpc_order = order;
+        }
+        if self.fast {
+            cfg.make_fast();
         }
         cfg.validate(sample_rate, self.lax)?;
         Ok(cfg)
