@@ -108,3 +108,51 @@ fn several_inputs_go_on_after_a_failure() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("-o takes a single input"));
 }
+
+/// Several inputs share one GPU (opened once, handed from file to file): every output must equal the one from
+/// encoding that file on its own. Runs on every GPU backend found.
+#[test]
+fn several_inputs_share_the_gpu_without_changing_output() {
+    let dir = work_dir();
+    let mut rng = common::Rng(0x6E0_2026_1211);
+    let inputs: Vec<PathBuf> = (0..3)
+        .map(|k| {
+            let path = dir.join(format!("shared-gpu-{k}.wav"));
+            let samples: Vec<i32> = (0..44_100 * 2 * 2)
+                .map(|i| ((i as f64 * (0.01 + 0.004 * k as f64)).sin() * 9000.0) as i32 + rng.signed(6))
+                .collect();
+            common::write_wav(&path, 44_100, 2, 16, 16, &samples);
+            path
+        })
+        .collect();
+    for backend in common::gpu_backends() {
+        // Each file alone.
+        let mut single = Vec::new();
+        for input in &inputs {
+            let out = input.with_extension(format!("{backend}-single.flac"));
+            let status = Command::new(env!("CARGO_BIN_EXE_flacgpu"))
+                .arg(input)
+                .arg("-o")
+                .arg(&out)
+                .args(["-f", "-q", "-8", "--backend", backend])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{backend}: single encode");
+            single.push(std::fs::read(&out).unwrap());
+        }
+        // All in one call, each to its default name.
+        for input in &inputs {
+            let _ = std::fs::remove_file(input.with_extension("flac"));
+        }
+        let status = Command::new(env!("CARGO_BIN_EXE_flacgpu"))
+            .args(&inputs)
+            .args(["-f", "-q", "-8", "--backend", backend])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{backend}: encode of several inputs");
+        for (input, want) in inputs.iter().zip(&single) {
+            let got = std::fs::read(input.with_extension("flac")).unwrap();
+            assert!(&got == want, "{backend}: {} differs when encoded together", input.display());
+        }
+    }
+}

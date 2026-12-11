@@ -67,11 +67,77 @@ pub struct EncodeStats {
 /// Progress callback: (samples done, total samples if known).
 pub type Progress<'a> = &'a mut dyn FnMut(u64, Option<u64>);
 
+/// A GPU kept open between encodes of several inputs: the first encode that opens one leaves it here when it is
+/// done, the next one takes it instead of opening the device again (about 0.2 s each). Also remembers that `auto`
+/// found no usable GPU. Use one cache per set of options; clones share the same device.
+#[derive(Clone, Default)]
+pub struct GpuCache(#[cfg_attr(not(feature = "gpu"), allow(dead_code))] std::sync::Arc<Mutex<CachedGpu>>);
+
+#[derive(Default)]
+enum CachedGpu {
+    #[default]
+    Unknown,
+    /// `auto` found no usable GPU.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    Unavailable,
+    #[cfg(feature = "gpu")]
+    Open(Box<dyn flac_gpu::Evaluator>),
+}
+
+impl GpuCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(feature = "gpu")]
+    fn take(&self) -> Option<Box<dyn flac_gpu::Evaluator>> {
+        let mut slot = self.0.lock().expect("GPU cache lock");
+        match std::mem::take(&mut *slot) {
+            CachedGpu::Open(gpu) => Some(gpu),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn put(&self, gpu: Box<dyn flac_gpu::Evaluator>) {
+        *self.0.lock().expect("GPU cache lock") = CachedGpu::Open(gpu);
+    }
+
+    #[cfg(feature = "gpu")]
+    fn mark_unavailable(&self) {
+        *self.0.lock().expect("GPU cache lock") = CachedGpu::Unavailable;
+    }
+
+    #[cfg(feature = "gpu")]
+    fn holds_gpu(&self) -> bool {
+        matches!(*self.0.lock().expect("GPU cache lock"), CachedGpu::Open(_))
+    }
+
+    #[cfg(feature = "gpu")]
+    fn known_unavailable(&self) -> bool {
+        matches!(*self.0.lock().expect("GPU cache lock"), CachedGpu::Unavailable)
+    }
+}
+
 pub fn encode(
+    source: Box<dyn PcmSource>,
+    output: Output,
+    opts: &EncodeOptions,
+    progress: Progress,
+) -> Result<EncodeStats> {
+    encode_with_gpu_cache(source, output, opts, progress, None)
+}
+
+/// `encode`, taking an open GPU from `cache` (and leaving it there afterwards) when one is given.
+pub fn encode_with_gpu_cache(
     mut source: Box<dyn PcmSource>,
     output: Output,
     opts: &EncodeOptions,
     progress: Progress,
+    cache: Option<&GpuCache>,
 ) -> Result<EncodeStats> {
     let start = Instant::now();
     let format = source.format();
@@ -116,6 +182,7 @@ pub fn encode(
         md5: opts.md5.then(Md5::new),
         pool,
         engine,
+        gpu_cache: cache.cloned(),
         usage: EngineUsage::default(),
         verify: opts.verify,
     };
@@ -198,6 +265,8 @@ struct Pipeline {
     md5: Option<Md5>,
     pool: rayon::ThreadPool,
     engine: Engine,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    gpu_cache: Option<GpuCache>,
     usage: EngineUsage,
     verify: bool,
 }
@@ -623,13 +692,24 @@ impl Pipeline {
             };
             let mut worker = Some((gpu_input, gpu_output, ready_tx));
             // Opens the device (unless given) and evaluates work sets until the input channel closes.
+            let cache = self.gpu_cache.clone();
             let mut start_gpu = |source: GpuSource| {
                 let (gpu_input, gpu_output, ready_tx) = worker.take().expect("GPU thread starts once");
+                let cache = cache.clone();
                 scope.spawn(move || {
-                    let gpu = match source {
-                        GpuSource::Fixed(kind, device) => flac_gpu::open(kind, device).map_err(|e| e.0),
-                        GpuSource::Lazy(device) => open_auto_gpu(device).ok_or_else(|| "no suitable GPU".into()),
+                    let adaptive = matches!(source, GpuSource::Lazy(_));
+                    let gpu = match cache.as_ref().and_then(GpuCache::take) {
+                        Some(gpu) => Ok(gpu),
+                        None => match source {
+                            GpuSource::Fixed(kind, device) => flac_gpu::open(kind, device).map_err(|e| e.0),
+                            GpuSource::Lazy(device) => open_auto_gpu(device).ok_or_else(|| "no suitable GPU".into()),
+                        },
                     };
+                    if adaptive && gpu.is_err() {
+                        if let Some(cache) = &cache {
+                            cache.mark_unavailable();
+                        }
+                    }
                     let _ = ready_tx.send(match &gpu {
                         Ok(g) => Ok(format!("{}: {}", g.device().backend, g.device().name)),
                         Err(e) => Err(e.clone()),
@@ -644,6 +724,8 @@ impl Pipeline {
                     let device_slots = gpu.in_flight().clamp(1, flac_gpu::MAX_IN_FLIGHT);
                     let mut closed = false;
                     let mut last_done = Instant::now();
+                    // A device that reported an error is not handed on to the next input.
+                    let healthy = std::cell::Cell::new(true);
                     // Collects the oldest batch and sends it to the main thread; false once that is gone.
                     let mut finish_oldest =
                         |pending: &mut std::collections::VecDeque<InFlight>, gpu: &mut Box<dyn flac_gpu::Evaluator>| {
@@ -654,7 +736,10 @@ impl Pipeline {
                             if submitted {
                                 match gpu.collect(&mut work.results) {
                                     Ok(time) => kernels = time,
-                                    Err(e) => work.error = Some(e.0),
+                                    Err(e) => {
+                                        healthy.set(false);
+                                        work.error = Some(e.0);
+                                    }
                                 }
                             }
                             let now = Instant::now();
@@ -697,6 +782,7 @@ impl Pipeline {
                                     let submitted = match gpu.submit(&work.samples, &work.jobs, limits) {
                                         Ok(()) => true,
                                         Err(e) => {
+                                            healthy.set(false);
                                             work.error = Some(e.0);
                                             false
                                         }
@@ -716,6 +802,18 @@ impl Pipeline {
                             break;
                         }
                     }
+                    // Collect what is still outstanding (the main thread stopped early), then keep the device for
+                    // the next input if it is clean.
+                    while let Some(InFlight { mut work, submitted, .. }) = pending.pop_front() {
+                        if submitted && gpu.collect(&mut work.results).is_err() {
+                            healthy.set(false);
+                        }
+                    }
+                    if healthy.get() {
+                        if let Some(cache) = &cache {
+                            cache.put(gpu);
+                        }
+                    }
                 });
             };
             if !policy.adaptive {
@@ -732,8 +830,15 @@ impl Pipeline {
             let mut in_flight = 0usize;
             let mut frame_number = 0u64;
             let mut frames_done = 0u64;
+            if policy.adaptive && self.gpu_cache.as_ref().is_some_and(GpuCache::known_unavailable) {
+                // An earlier input found no usable GPU.
+                source = None;
+                policy.gpu_ready(None);
+            }
+            // An already open GPU costs nothing to start: use it from the first batch on.
+            let cached_gpu = self.gpu_cache.as_ref().is_some_and(GpuCache::holds_gpu);
             for batch in batches {
-                if source.is_some() && policy.should_start_gpu(frames_done, total_frames) {
+                if source.is_some() && (cached_gpu || policy.should_start_gpu(frames_done, total_frames)) {
                     start_gpu(source.take().unwrap());
                 }
                 let batch_frames = batch.samples.div_ceil(self.cfg.block_size) as u64;

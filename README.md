@@ -33,7 +33,7 @@ shorter frame number.
 flacgpu input.wav                     # writes input.flac, level 8
 flacgpu input.wav -o out.flac -5      # compression levels -0 .. -11 (9..11 need --lax at <= 48 kHz)
 flacgpu input.wav -o out.flac -8 --fast  # narrower search: close to flac -8 in speed, still smaller files
-flacgpu *.wav -8                      # several inputs, one after another (each to its own .flac)
+flacgpu *.wav -8                      # several inputs, one after another (each to its own .flac; the GPU is opened once)
 flacgpu input.wav -o out.flac -8 -l 12   # maximum LPC order, as flac -l
 flacgpu - -o out.flac < input.wav     # stdin
 flacgpu input.wav -o - > out.flac     # stdout (no seek table, MD5 left empty)

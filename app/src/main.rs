@@ -280,8 +280,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
     });
     let mut failed = 0usize;
+    // One GPU for all inputs: opened by the first file that uses it, then handed on.
+    let gpu = flac_runtime::GpuCache::new();
     for input in inputs {
-        let result = if cli.test { test_file(input, raw, cli.quiet) } else { encode_file(&cli, &opts, input, raw) };
+        let result =
+            if cli.test { test_file(input, raw, cli.quiet) } else { encode_file(&cli, &opts, input, raw, &gpu) };
         if let Err(e) = result {
             let e = e.context(input.display().to_string());
             // A single input reports its error as the program's; several go on with the next file.
@@ -304,7 +307,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 }
 
 /// Encodes one input.
-fn encode_file(cli: &Cli, opts: &EncodeOptions, input: &Path, raw: Option<RawSpec>) -> anyhow::Result<()> {
+fn encode_file(
+    cli: &Cli,
+    opts: &EncodeOptions,
+    input: &Path,
+    raw: Option<RawSpec>,
+    gpu: &flac_runtime::GpuCache,
+) -> anyhow::Result<()> {
     let output_path = match &cli.output {
         Some(p) => p.clone(),
         None if cli.benchmark => PathBuf::from(NULL_DEVICE),
@@ -347,7 +356,7 @@ fn encode_file(cli: &Cli, opts: &EncodeOptions, input: &Path, raw: Option<RawSpe
             }
         }
     };
-    let stats = flac_runtime::encode(source, output, opts, &mut progress)?;
+    let stats = flac_runtime::encode_with_gpu_cache(source, output, opts, &mut progress, Some(gpu))?;
     if cli.benchmark {
         // Always printed: the speed is the result.
         let secs = stats.elapsed.as_secs_f64().max(1e-9);

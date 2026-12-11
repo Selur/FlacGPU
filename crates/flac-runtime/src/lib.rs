@@ -8,7 +8,7 @@ pub mod scheduler;
 
 pub use check::{CheckStats, Md5Check, check};
 pub use configuration::{Backend, EncodeOptions};
-pub use scheduler::{EncodeStats, Output, encode};
+pub use scheduler::{EncodeStats, GpuCache, Output, encode, encode_with_gpu_cache};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
