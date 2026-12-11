@@ -52,7 +52,7 @@ Stufen 9–11 brauchen bei ≤ 48 kHz `--lax` (LPC-Ordnung > 12).
 - Geprüft: `crates/flac-gpu/tests/opencl_exact.rs` (GPU-Größen = CPU-Referenz für 8…31 Bit, n 17…16384, Ordnung 0…32, Überlauf, beide Suchmodi, eingeschränkte Ordnungsbereiche), `roundtrip_opencl` (alle synthetischen Fälle, Stufen 5/8/11, `flac -t -w`), `diffcheck.py --new-args "--backend opencl"` gegen das Phase-1-Binary: alle 30 Kombinationen (6 Dateien × Stufen 0/3/5/8/11) byteidentisch; ebenso auf der AMD-iGPU (gfx1036, `--gpu-device 1`).
 - Beim Test gefunden und in CPU und GPU behoben: `max_usable_order` konnte bei Mindestpartitionsordnung > 0 eine Ordnung liefern, die die Blockgröße nicht teilt (die Presets nutzen immer 0, die Ausgabe war nie betroffen).
 
-### Messwerte OpenCL (RTX 4080, Ryzen 9 7950X; Wandzeit, bestes von 2)
+### Messwerte OpenCL (RTX 4080, Ryzen 9 7950X; Wandzeit, bestes von 2; Stand Phase 3, aktuelle Werte unter „Messwerte (2026-12-11)“)
 
 | Datei | Stufe | CPU | OpenCL |
 |---|---:|---:|---:|
@@ -149,9 +149,28 @@ Gegenüber Phase 1: Stufe 11 bis 16,5× (movie 87 → 5,3 s), Stufe 8 bis 7,7× 
 - MD5-Eingabe: breitenspezialisierte Umwandlung (1/2/3/4 Byte). MD5 selbst (md-5, reines Rust, ~0,57 GB/s, `md5sum` ~0,9 GB/s) ist der serielle Boden bei niedrigen Stufen. Auf eigenem Thread (2026-12-11) sank die 100-min-Datei (1,15 GB) bei Stufe 0 von 2,73 auf 2,05 s, bei Stufe 3 von 2,72 auf 2,11 s, bei Stufe 5 von 2,84 auf 2,38 s (Bytes gleich); ohne MD5 braucht Stufe 3 1,54 s.
 - Differenztest `crates/flac-cpu/tests/kernels.rs`: alle auf der CPU verfügbaren Sätze gegen Skalar, inkl. 8…31 Bit, Extremwerte, Ordnung 1…32, Shift 0…15, Überlauffälle.
 
-## Messwerte (2026-12-03, Ryzen 9 7950X, 16 Kerne/32 Threads, AVX-512-Kernel)
+## Messwerte (2026-12-11, Ryzen 9 7950X, 16 Kerne/32 Threads, AVX-512-Kernel, RTX 4080)
 
-Größe relativ zu `flac` derselben Stufe (unverändert seit Phase 1, Bytes identisch); alle Ausgaben bestehen `flac -t -w`. Zeiten: bestes von 3 Läufen, Wandzeit inkl. Prozessstart.
+Größe relativ zu `flac` (git-59fa340) derselben Stufe; alle Ausgaben bestehen `flac -t`. Zeiten: bestes von 3 Läufen, Wandzeit inkl. Prozessstart, Standardeinstellungen (MD5, fsync; flacgpu `auto`, `flac -X -j 16`, FLACCL 2.2.6 ohne `--cpu-threads`). Die Größen von flacgpu bei Stufe 5 sind seit der korrigierten Partitionsordnungsschätzung bei Mehrkanalmaterial kleiner als am 2026-12-03.
+
+| Datei | flacgpu -5 | FLACCL -5 | flacgpu -8 | FLACCL -8 | Zeit -5 flacgpu/flac/FLACCL | Zeit -8 flacgpu/flac/FLACCL |
+|---|---:|---:|---:|---:|---|---|
+| test2.0 (17 s) | −0,62 % | −0,40 % | −0,54 % | −0,13 % | 0,07 / 0,06 / 0,32 s | 0,10 / 0,06 / 0,32 s |
+| test5.1 (33 s) | −3,58 % | +87,06 % | −2,71 % | +1,98 % | 0,09 / 0,08 / 0,35 s | 0,10 / 0,08 / 0,34 s |
+| testMono (120 s) | −0,21 % | +0,12 % | −0,12 % | +0,03 % | 0,08 / 0,07 / 0,35 s | 0,14 / 0,07 / 0,37 s |
+| movie-stereo16 (300 s) | −0,20 % | +0,08 % | −0,08 % | +0,30 % | 0,18 / 0,15 / 0,53 s | 0,50 / 0,16 / 0,53 s |
+| truehd 7.1/24 (61 s) | −1,68 % | +0,18 % | −1,53 % | +0,77 % | 0,19 / 0,15 / 0,51 s | 0,37 / 0,14 / 0,51 s |
+| dtsma 7.1/24/96 (21 s) | −0,23 % | +3,07 % | −0,32 % | +0,65 % | 0,18 / 0,11 / 0,46 s | 0,26 / 0,11 / 0,46 s |
+
+100-min-Datei (movie ×20, 1,15 GB): `flac -8 -j 16` 1,7 s (497 386 320 B); flacgpu Stufe 8 `auto` 3,55 s, mit `--no-fsync` 3,10 s (497 020 677 B, −0,07 %), CPU allein ~14 s; FLACCL `-8` 4,58 s, mit `--cpu-threads 8` 2,44 s (498 846 736 B, +0,29 %). Stufe 5: flacgpu 2,29 s (`--no-fsync` 1,82 s), FLACCL 4,60 s bzw. 2,47 s, flac 1,4 s. Bei Stufe 8 ist FLACCL mit zusätzlichen CPU-Threads auf langen Dateien schneller, flacgpu erzeugt 0,37 % kleinere Dateien.
+
+`tools/perfcheck.py` (Basis `perf-baseline.json`, neu aufgenommen 2026-12-11; die vom 2026-12-03 liegt daneben als `perf-baseline-2026-12-03.json`): movie Stufe 5 CPU 0,15 → 0,12 s, Stufe 8 CPU 0,92 → 0,74 s, Stufe 8 `auto` 0,56 → 0,49 s, Stufe 11 `auto` 3,80 → 2,75 s, truehd Stufe 8 `auto` 0,40 → 0,34 s, dtsma Stufe 11 `auto` 1,33 → 1,25 s.
+
+Threadzahl (100-min-Datei, Median aus 3): mit GPU sind etwas weniger Threads schneller (Stufe 5: 20 Threads 1,60 s gegen 32 Threads 1,80 s; Stufe 7: 24 → 2,01 gegen 2,11 s; Stufe 8: 24 → 3,05 gegen 3,12 s), der reine CPU-Pfad braucht alle (Stufe 8 movie 24 Threads 0,91 s gegen 32 Threads 0,78 s). 30 statt 32 Threads brächten auf diesem Rechner ~3 % bei Stufe 5, kosteten auf dem M4 Pro (14 Kerne, ohne SMT) aber 2 von 14 Kernen; der Standard bleibt „alle logischen CPUs“.
+
+Verworfen (2026-12-11): 16-Bit-Upload der Samples, wenn ein Batch passt (zwei Kernelvarianten; seit der Überlappung von Upload und Kernel 0–3 %, im Rauschen); für Stufe 8 nur auf der CPU gibt es keinen billigen bytegleichen Hebel mehr (neun `rice_sums3`-Durchgänge je Kandidat, 1 176 von ~2 640 µs je Rahmen, laufen nahe Speichertempo; das Zusammenlegen von Residuum und Partitionsstatistik spart höchstens ~4 %).
+
+Messwerte 2026-12-03 (vor den Optimierungen dieses Tages), gleiche Spalten, Zeit -5 ohne FLACCL, `flac` einfädig:
 
 | Datei | flacgpu -5 | FLACCL -5 | flacgpu -8 | FLACCL -8 | Zeit -5 flacgpu/flac | Zeit -8 flacgpu/flac/FLACCL |
 |---|---:|---:|---:|---:|---|---|
@@ -166,7 +185,7 @@ Phase-2-Gewinn gegenüber Phase 1 (gleiche Bytes, `tools/diffcheck.py`): Stufe 8
 
 Einzelthread, 64 Stereo-Rahmen à 4096 (`cargo bench -p flac-cpu`): Stufe 8 1166 → 254 ms, Stufe 5 72 → 21 ms. Kernel: LPC-Residuum Ordnung 12 25,3 → 1,3 µs, Autokorrelation 13 Lags 29 → 10,9 µs, exakte Rice-Suche über alle Ordnungen 37 → 7,6 µs.
 
-Skalierung Stufe 8 (movie): 8 Threads 2,84 s, 16 → 1,59 s, 32 → 0,94 s; rechengebunden.
+Skalierung Stufe 8 (movie, Stand 2026-12-03): 8 Threads 2,84 s, 16 → 1,59 s, 32 → 0,94 s; rechengebunden. Am 2026-12-11: 16 Threads 0,93 s, 24 → 0,91 s, 30 → 0,77 s, 32 → 0,78 s.
 
 ### Kosten der Suchbreite von Stufe 8 (Einzelthread, 64 Rahmen, relative Größe)
 
@@ -194,4 +213,4 @@ Die exakte Partitionsordnungssuche kostet in Stufe 8 über die Hälfte der Zeit 
 7. Verteilbarer Testkorpus mit Prüfsummen; CI erst nach Anlegen eines GitHub-Remotes aktiv.
 8. Original-CLI-Kompatibilität prüfen (`-b`, `-p`, `--lax`, `--no-md5`, `--no-seektable`, `-f`, `-q` sind vorhanden; `--cpu-rice` entfällt).
 9. FLAC-Eingabe parallel dekodieren (Rahmengrenzen per Sync-Suche + CRC, dann Worker); bei Stufe 0–5 ist der einfädige Decoder der Engpass (2–3× langsamer als WAV-Eingabe).
-10. Tempo gegen libFLAC: flac git-59fa340 `-8 -j 16` braucht für die 100-min-Datei 1,73 s (497 386 320 B, `-j 1` 13,3 s); flacgpu Stufe 8 auto 4,49 s (497 020 677 B, −0,07 %), CPU allein 18,8 s, Stufe 3 2,64 s. Der CPU-Pfad braucht mit 32 Threads (16 Kerne) länger als libFLAC `-8` mit einem, also gut 20× mehr Rechenzeit je Kern; Hauptkritik im Hydrogenaudio-Thread.
+10. Tempo gegen libFLAC und FLACCL (100-min-Datei, Stand 2026-12-11): `flac -8 -j 16` 1,7 s; flacgpu Stufe 8 `auto` 3,1–3,55 s (mit/ohne fsync), CPU allein ~14 s (am 2026-12-03: 4,49 s bzw. 18,8 s); FLACCL `-8 --cpu-threads 8` 2,44 s mit 0,37 % größeren Dateien. Der verbleibende Abstand bei Stufe 8 kommt aus der Kandidatenzahl (77 je Kanal gegen ~10 bei libFLAC); schnellere Presets für Stufe 8 (maximale Partitionsordnung 6; libFLAC-ähnliche Suche) ändern den Bitstrom und sind offen (Entscheidung von Selur, 2026-12-03: Stufe 8 bleibt).
