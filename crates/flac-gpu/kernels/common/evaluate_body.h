@@ -141,6 +141,41 @@ FN void fine_from_memory(uint po, uint top, uint n, uint order, GLOBAL const uin
     BARRIER_LOCAL();
 }
 
+// Best coding of partition `p` of order `po` from fine3: Rice around its hint or escape. Returns the bits and sets
+// *k to the parameter (ESCAPED for escape coding).
+FN ulong partition_cost(uint po, uint top, uint p, ulong np, LOCAL const ulong *sums, LOCAL const uint *mags,
+                        uint h, LOCAL const ulong *fine3, PRIVATE uint *k_out) {
+    const uint level = (1u << po) - 1;
+    const uint up = top - po;
+    ulong acc[3] = {0, 0, 0};
+    for (uint q = p << up; q < (p + 1) << up; q++) {
+        acc[0] += fine3[3 * q];
+        acc[1] += fine3[3 * q + 1];
+        acc[2] += fine3[3 * q + 2];
+    }
+    uint lo = h > 0 ? h - 1 : 0u;
+    uint hi = min(h + 1, MAX_RICE);
+    ulong best = INVALID;
+    uint best_k = lo;
+    for (uint k = lo; k <= hi; k++) {
+        ulong bits = np * (ulong)(k + 1) + acc[k - lo];
+        if (bits < best) {
+            best = bits;
+            best_k = k;
+        }
+    }
+    uint width = escape_width(mags[level + p], sums[level + p]);
+    if (width <= 31) {
+        ulong bits = 5 + np * (ulong)width;
+        if (bits < best) {
+            best = bits;
+            best_k = ESCAPED;
+        }
+    }
+    *k_out = best_k;
+    return best;
+}
+
 // Exact size at order `po` from fine3 (finest-partition sums for the parameters of order `po`).
 // Every work-item must call it; the result is valid in all of them.
 FN ulong finish_order(uint po, uint top, uint n, uint order, LOCAL const ulong *sums, LOCAL const uint *mags,
@@ -149,44 +184,58 @@ FN ulong finish_order(uint po, uint top, uint n, uint order, LOCAL const ulong *
     const uint count = 1u << po;
     const uint level = count - 1;
     const ulong plen = n >> po;
-    const uint up = top - po;
     ulong my_bits = 0;
     uint my_k = 0;
     for (uint p = lid; p < count; p += WG) {
-        ulong acc[3] = {0, 0, 0};
-        for (uint q = p << up; q < (p + 1) << up; q++) {
-            acc[0] += fine3[3 * q];
-            acc[1] += fine3[3 * q + 1];
-            acc[2] += fine3[3 * q + 2];
-        }
         ulong np = p == 0 ? plen - order : plen;
-        uint h = hints[level + p];
-        uint lo = h > 0 ? h - 1 : 0u;
-        uint hi = min(h + 1, MAX_RICE);
-        ulong best = INVALID;
-        uint best_k = lo;
-        for (uint k = lo; k <= hi; k++) {
-            ulong bits = np * (ulong)(k + 1) + acc[k - lo];
-            if (bits < best) {
-                best = bits;
-                best_k = k;
-            }
-        }
-        uint width = escape_width(mags[level + p], sums[level + p]);
-        if (width <= 31) {
-            ulong bits = 5 + np * (ulong)width;
-            if (bits < best) {
-                best = bits;
-                best_k = ESCAPED;
-            }
-        }
-        my_bits += best;
-        if (best_k != ESCAPED) my_k = max(my_k, best_k);
+        uint k;
+        my_bits += partition_cost(po, top, p, np, sums, mags, hints[level + p], fine3, &k);
+        if (k != ESCAPED) my_k = max(my_k, k);
     }
     uint max_k;
     ulong data = reduce(my_bits, my_k, red_bits, red_k, &max_k, lid);
     ulong param_bits = max_k <= MAX_RICE_METHOD0 ? 4 : 5;
     return 6 + (ulong)count * param_bits + data;
+}
+
+// Cost and parameter of every partition of order `po` from fine3 into costs[node] and ks[node] (0 for escape
+// coding; ks may be the hint array, whose entry is read first). Every work-item must call it.
+FN void order_costs(uint po, uint top, uint n, uint order, LOCAL const ulong *sums, LOCAL const uint *mags,
+                    LOCAL uint *ks, LOCAL const ulong *fine3, LOCAL ulong *costs, uint lid) {
+    const uint count = 1u << po;
+    const uint level = count - 1;
+    const ulong plen = n >> po;
+    for (uint p = lid; p < count; p += WG) {
+        ulong np = p == 0 ? plen - order : plen;
+        uint k;
+        costs[level + p] = partition_cost(po, top, p, np, sums, mags, ks[level + p], fine3, &k);
+        ks[level + p] = k == ESCAPED ? 0u : k;
+    }
+}
+
+// Smallest exact size over orders bottom..top from the costs and parameters of order_costs: one tree reduction
+// over all orders at once (each order's total and maximum parameter end up in its first node). Every work-item
+// must call it; the result is valid in all of them.
+FN ulong best_of_orders(uint top, uint bottom, LOCAL ulong *costs, LOCAL uint *ks, uint lid) {
+    const uint nodes = (2u << top) - 1;
+    for (uint s = 1; s < (1u << top); s <<= 1) {
+        for (uint i = lid; i < nodes; i += WG) {
+            uint po = 31 - clz(i + 1);
+            uint p = i + 1 - (1u << po);
+            if ((p & (2 * s - 1)) == 0 && p + s < (1u << po)) {
+                costs[i] += costs[i + s];
+                ks[i] = max(ks[i], ks[i + s]);
+            }
+        }
+        BARRIER_LOCAL();
+    }
+    ulong best = INVALID;
+    for (uint po = bottom; po <= top; po++) {
+        uint first = (1u << po) - 1;
+        ulong param_bits = ks[first] <= MAX_RICE_METHOD0 ? 4 : 5;
+        best = min(best, 6 + (ulong)(1u << po) * param_bits + costs[first]);
+    }
+    return best;
 }
 
 // Work-group storage, declared by the kernel entry point.
@@ -338,12 +387,14 @@ FN void evaluate_body(GLOBAL_RO int *samples, GLOBAL_RO Job *jobs, GLOBAL_RO sho
                 }
             }
         }
+        // Per order: partition costs into `estimates` (unused in this mode) and parameters over the hints.
         for (uint l = 0; l < levels; l++) {
             if (q < parts) store_triple(fine3, q, a[l], odd[l], low[l]);
             BARRIER_LOCAL();
-            ulong bits = finish_order(top - l, top, n, order, sums, mags, hints, fine3, red_bits, red_k, lid);
-            if (bits <= best) best = bits;
+            order_costs(top - l, top, n, order, sums, mags, hints, fine3, estimates, lid);
+            BARRIER_LOCAL();
         }
+        best = best_of_orders(top, bottom, estimates, hints, lid);
 #else
         for (int po = (int)top; po >= (int)bottom; po--) {
             fine_from_memory((uint)po, top, n, order, f, hints, fine3, lid);
