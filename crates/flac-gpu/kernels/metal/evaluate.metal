@@ -11,6 +11,9 @@ using namespace metal;
 #define PRIVATE thread
 #define BARRIER_LOCAL() threadgroup_barrier(mem_flags::mem_threadgroup)
 #define BARRIER_ALL() threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device)
+// Apple GPUs run SIMD groups of 32 consecutive threads of a one-dimensional threadgroup.
+#define SIMD_WIDTH 32
+#define SHUFFLE_DOWN_U32(value, delta) simd_shuffle_down((uint)(value), (ushort)(delta))
 
 #include_body
 

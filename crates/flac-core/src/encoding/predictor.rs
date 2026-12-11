@@ -190,11 +190,11 @@ fn generate(
         }
         let mut orders: Vec<usize> = (1..=available).collect();
         if let OrderSearch::Estimate(keep) = cfg.order_search {
-            let est = |o: usize| {
-                let p = lpc::default_precision(n, bps, o);
-                lpc::estimate_bits(models.error[o - 1], n, o, p, bps)
-            };
-            orders.sort_by(|&a, &b| est(a).total_cmp(&est(b)).then(a.cmp(&b)));
+            // Each order's estimate once (the comparator would recompute it for every comparison).
+            let est: Vec<f64> = (1..=available)
+                .map(|o| lpc::estimate_bits(models.error[o - 1], n, o, lpc::default_precision(n, bps, o), bps))
+                .collect();
+            orders.sort_by(|&a, &b| est[a - 1].total_cmp(&est[b - 1]).then(a.cmp(&b)));
             orders.truncate(keep.max(1) as usize);
         }
         for order in orders {

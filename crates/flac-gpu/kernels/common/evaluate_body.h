@@ -2,7 +2,9 @@
 // Exact residual-section size of FLAC predictor candidates: one work-group (threadgroup) per candidate.
 // Integer-only port of flac_core::encoding::rice::RiceScratch::choose (uncapped); results must match it bit for bit.
 // Shared by the OpenCL and Metal backends. The including prelude defines WG and the address-space and
-// barrier macros FN, GLOBAL, GLOBAL_RO, LOCAL, PRIVATE, BARRIER_LOCAL() and BARRIER_ALL().
+// barrier macros FN, GLOBAL, GLOBAL_RO, LOCAL, PRIVATE, BARRIER_LOCAL() and BARRIER_ALL(). A prelude may also
+// define SIMD_WIDTH and SHUFFLE_DOWN_U32(value, delta) (lane i reads lane i + delta of its SIMD group) when work-items
+// lid, lid + 1, ... of an aligned block of SIMD_WIDTH form one SIMD group.
 
 #define MAX_PARTS 256
 #define LEVELS (2 * MAX_PARTS - 1)
@@ -141,16 +143,15 @@ FN void fine_from_memory(uint po, uint top, uint n, uint order, GLOBAL const uin
     BARRIER_LOCAL();
 }
 
-// Best coding of partition `p` of order `po` from fine3: Rice around its hint or escape. With `summed`, the
-// partition's sums are already in its first finest partition; otherwise they are added up here. Returns the bits
-// and sets *k to the parameter (ESCAPED for escape coding).
+// Best coding of partition `p` of order `po` from fine3: Rice around its hint or escape. The partition's sums are
+// the fine3 entries of its finest partitions at multiples of `step` (1: all of them; the group size: already added
+// up in the first). Returns the bits and sets *k to the parameter (ESCAPED for escape coding).
 FN ulong partition_cost(uint po, uint top, uint p, ulong np, LOCAL const ulong *sums, LOCAL const uint *mags,
-                        uint h, LOCAL const ulong *fine3, uint summed, PRIVATE uint *k_out) {
+                        uint h, LOCAL const ulong *fine3, uint step, PRIVATE uint *k_out) {
     const uint level = (1u << po) - 1;
     const uint up = top - po;
     ulong acc[3] = {0, 0, 0};
-    const uint last = summed ? (p << up) + 1 : (p + 1) << up;
-    for (uint q = p << up; q < last; q++) {
+    for (uint q = p << up; q < (p + 1) << up; q += step) {
         acc[0] += fine3[3 * q];
         acc[1] += fine3[3 * q + 1];
         acc[2] += fine3[3 * q + 2];
@@ -191,7 +192,7 @@ FN ulong finish_order(uint po, uint top, uint n, uint order, LOCAL const ulong *
     for (uint p = lid; p < count; p += WG) {
         ulong np = p == 0 ? plen - order : plen;
         uint k;
-        my_bits += partition_cost(po, top, p, np, sums, mags, hints[level + p], fine3, 0, &k);
+        my_bits += partition_cost(po, top, p, np, sums, mags, hints[level + p], fine3, 1, &k);
         if (k != ESCAPED) my_k = max(my_k, k);
     }
     uint max_k;
@@ -200,21 +201,29 @@ FN ulong finish_order(uint po, uint top, uint n, uint order, LOCAL const ulong *
     return 6 + (ulong)count * param_bits + data;
 }
 
-// Cost and parameter of every partition of order `po` from fine3, whose sums each partition's first finest
-// partition already holds (see sum_groups), into costs[node] and ks[node] (0 for escape coding; ks may be the hint
-// array, whose entry is read first). Every work-item must call it.
+// Cost and parameter of every partition of order `po` from fine3 (sums at multiples of `step`, see
+// partition_cost) into costs[node] and ks[node] (0 for escape coding; ks may be the hint array, whose entry is read
+// first). Every work-item must call it.
 FN void order_costs(uint po, uint top, uint n, uint order, LOCAL const ulong *sums, LOCAL const uint *mags,
-                    LOCAL uint *ks, LOCAL const ulong *fine3, LOCAL ulong *costs, uint lid) {
+                    LOCAL uint *ks, LOCAL const ulong *fine3, uint step, LOCAL ulong *costs, uint lid) {
     const uint count = 1u << po;
     const uint level = count - 1;
     const ulong plen = n >> po;
     for (uint p = lid; p < count; p += WG) {
         ulong np = p == 0 ? plen - order : plen;
         uint k;
-        costs[level + p] = partition_cost(po, top, p, np, sums, mags, ks[level + p], fine3, 1, &k);
+        costs[level + p] = partition_cost(po, top, p, np, sums, mags, ks[level + p], fine3, step, &k);
         ks[level + p] = k == ESCAPED ? 0u : k;
     }
 }
+
+#ifdef SIMD_WIDTH
+FN ulong shuffle_down_u64(ulong v, uint delta) {
+    uint lo = SHUFFLE_DOWN_U32((uint)v, delta);
+    uint hi = SHUFFLE_DOWN_U32((uint)(v >> 32), delta);
+    return ((ulong)hi << 32) | lo;
+}
+#endif
 
 // Adds the finest-partition sums of fine3 in groups of 2^up, in parallel: afterwards the first finest partition of
 // each group holds the group's sums. Every work-item must call it.
@@ -407,10 +416,26 @@ FN void evaluate_body(GLOBAL_RO int *samples, GLOBAL_RO Job *jobs, GLOBAL_RO sho
         }
         // Per order: partition costs into `estimates` (unused in this mode) and parameters over the hints.
         for (uint l = 0; l < levels; l++) {
+#ifdef SIMD_WIDTH
+            // Groups of up to SIMD_WIDTH finest partitions are added up in registers; larger groups keep one sum
+            // per SIMD group. a - odd and a - low stay divisible by 2 and 4, so the sums may be added first.
+            const uint group = min(1u << l, (uint)SIMD_WIDTH);
+            ulong ga = a[l];
+            uint godd = odd[l], glow = low[l];
+            for (uint s = 1; s < group; s <<= 1) {
+                ga += shuffle_down_u64(ga, s);
+                godd += SHUFFLE_DOWN_U32(godd, s);
+                glow += SHUFFLE_DOWN_U32(glow, s);
+            }
+            if (q < parts && (q & (group - 1)) == 0) store_triple(fine3, q, ga, godd, glow);
+            BARRIER_LOCAL();
+            order_costs(top - l, top, n, order, sums, mags, hints, fine3, group, estimates, lid);
+#else
             if (q < parts) store_triple(fine3, q, a[l], odd[l], low[l]);
             BARRIER_LOCAL();
             sum_groups(l, parts, fine3, lid);
-            order_costs(top - l, top, n, order, sums, mags, hints, fine3, estimates, lid);
+            order_costs(top - l, top, n, order, sums, mags, hints, fine3, 1u << l, estimates, lid);
+#endif
             BARRIER_LOCAL();
         }
         best = best_of_orders(top, bottom, estimates, hints, lid);

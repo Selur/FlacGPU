@@ -548,7 +548,7 @@ impl Pipeline {
                 if policy.use_gpu() {
                     let mut work = spare.pop().expect("a work set is free");
                     // Adaptive mode: the last frames of a GPU-bound batch are encoded on the CPU meanwhile.
-                    let tail = policy.cpu_tail(batch_frames as usize);
+                    let tail = policy.cpu_tail(batch_frames as usize, self.pool.current_num_threads());
                     let gpu_frames = batch_frames as usize - tail;
                     let t0 = Instant::now();
                     self.analyze_batch(&encoders, &batch, frame_number, gpu_frames, &mut work);
@@ -1018,19 +1018,32 @@ impl Policy {
     }
 
     /// Frames of a GPU batch of `frames` frames to encode on the CPU while the GPU evaluates the rest (adaptive
-    /// mode only). With per-frame costs E on the device, H on the CPU side of GPU frames and C for CPU encoding,
-    /// a share f balances both sides when (1 - f) E = (1 - f) H + f C, so f = (E - H) / (E - H + C); it is 0
-    /// unless the device is the bottleneck.
-    fn cpu_tail(&self, frames: usize) -> usize {
+    /// mode only), in whole rounds of `threads` frames: fewer frames than threads still take a full round. With
+    /// per-frame costs E on the device, H on the CPU side of GPU frames and C for CPU encoding, a tail of t frames
+    /// costs the GPU E (N - t) and the CPU side H (N - t) + C t; the tail with the smaller maximum wins (0 unless
+    /// the device is the bottleneck).
+    fn cpu_tail(&self, frames: usize, threads: usize) -> usize {
         let rate = |(t, f): (f64, f64)| if f > 0.0 { Some(t / f) } else { None };
         let (Some(c), Some(h), Some(e)) = (rate(self.cpu), rate(self.gpu_host), rate(self.gpu_device)) else {
             return 0;
         };
-        if !self.adaptive || e <= h {
+        if !self.adaptive || e <= h || threads == 0 {
             return 0;
         }
-        let share = ((e - h) / (e - h + c)).clamp(0.0, MAX_CPU_SHARE);
-        ((frames as f64 * share) as usize).min(frames.saturating_sub(1))
+        let cost = |t: usize| {
+            let gpu = (frames - t) as f64;
+            (e * gpu).max(h * gpu + c * t as f64)
+        };
+        let limit = ((frames as f64 * MAX_CPU_SHARE) as usize).min(frames.saturating_sub(1));
+        let mut best = 0;
+        let mut t = threads;
+        while t <= limit {
+            if cost(t) < cost(best) {
+                best = t;
+            }
+            t += threads;
+        }
+        best
     }
 
     fn report(&self) {
@@ -1087,5 +1100,29 @@ mod tests {
     fn slower_gpu_is_only_checked() {
         let gpu = simulate(0.28, 0.5, 1000);
         assert!((2..=40).contains(&gpu), "{gpu} GPU batches");
+    }
+
+    /// Policy with fixed per-frame costs (ms): CPU encoding, CPU side of GPU frames, device.
+    fn rates(cpu_ms: f64, host_ms: f64, device_ms: f64) -> Policy {
+        let ms = |v: f64| Duration::from_secs_f64(v * 1e-3 * 100.0);
+        let mut policy = Policy::new(true);
+        policy.record_cpu(100, ms(cpu_ms));
+        policy.record_gpu(100, ms(host_ms), ms(device_ms));
+        policy
+    }
+
+    #[test]
+    fn cpu_tail_comes_in_whole_rounds() {
+        // GPU-bound: slack (0.05 - 0.02) * 256 = 7.7 ms fits one round of 32 frames at 0.1 ms each.
+        let tail = rates(0.1, 0.02, 0.05).cpu_tail(256, 32);
+        assert!(tail > 0 && tail % 32 == 0, "tail {tail}");
+        // A round costs more than the slack saves: no tail.
+        assert_eq!(rates(0.4, 0.03, 0.04).cpu_tail(128, 16), 0);
+        // CPU side already the bottleneck: no tail.
+        assert_eq!(rates(0.1, 0.05, 0.04).cpu_tail(256, 32), 0);
+        // Fixed backend (not adaptive): never.
+        let mut fixed = rates(0.1, 0.02, 0.05);
+        fixed.adaptive = false;
+        assert_eq!(fixed.cpu_tail(256, 32), 0);
     }
 }
