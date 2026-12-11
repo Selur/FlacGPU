@@ -25,3 +25,4 @@ clap.workspace = true
 
 [dev-dependencies]
 flac-io.workspace = true
+md-5.workspace = true

@@ -46,6 +46,8 @@ pub enum Output {
         overwrite: bool,
     },
     Stdout,
+    /// Encoded and discarded (`-o nul`, `-o /dev/null`): for timing and checks.
+    Discard,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +126,14 @@ pub fn encode(
             check_input_md5(pipeline.md5.take().map(|m| m.finalize().into()), expected_md5)?;
             (s, s.div_ceil(pipeline.cfg.block_size as u64), b)
         }
+        Output::Discard => {
+            let mut writer = StreamWriter::new(std::io::sink(), &params)?;
+            pipeline.run(source.as_mut(), &mut writer, total, progress)?;
+            let (s, b) = (writer.samples_written(), writer.bytes_written());
+            writer.finish()?;
+            check_input_md5(pipeline.md5.take().map(|m| m.finalize().into()), expected_md5)?;
+            (s, s.div_ceil(pipeline.cfg.block_size as u64), b)
+        }
         Output::File { path, overwrite } => {
             if !overwrite && path.exists() {
                 return Err(Error::Config(format!("{} exists (use --force to replace it)", path.display())));
@@ -147,10 +157,17 @@ pub fn encode(
             })();
             match result {
                 Ok(r) => {
-                    if overwrite && path.exists() {
-                        fs::remove_file(&path)?;
+                    // The temporary file must not stay behind when the target cannot be replaced.
+                    let replaced = (|| -> std::io::Result<()> {
+                        if overwrite && path.exists() {
+                            fs::remove_file(&path)?;
+                        }
+                        fs::rename(&tmp, &path)
+                    })();
+                    if let Err(e) = replaced {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e.into());
                     }
-                    fs::rename(&tmp, &path)?;
                     r
                 }
                 Err(e) => {

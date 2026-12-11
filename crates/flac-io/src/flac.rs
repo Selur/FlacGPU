@@ -1,10 +1,16 @@
 //! FLAC input: metadata blocks and frames decoded with the frame decoder of `flac-core`.
+//!
+//! Frames are decoded speculatively in parallel: every sync code in a batch of input is a candidate frame start.
+//! The stream is then walked in order exactly as a sequential decoder would, using a candidate's result only
+//! where a frame really starts (false sync codes inside audio data are decoded and discarded).
 
+use std::collections::VecDeque;
 use std::io::Read;
 
-use flac_core::decode::{StreamFormat, decode_frame};
+use flac_core::decode::{DecodedFrame, StreamFormat, decode_frame};
 use flac_core::format::metadata::{BlockType, RawBlock, parse_vorbis_comment};
 use flac_core::format::streaminfo::{STREAMINFO_LEN, StreamInfo};
+use rayon::prelude::*;
 
 use crate::pcm::{PcmFormat, PcmSource, SourceMetadata};
 use crate::{IoError, Result};
@@ -17,6 +23,30 @@ const WINDOW: usize = 2 << 20;
 const MAX_WINDOW: usize = 64 << 20;
 /// Bytes read beyond the window in one refill, so the buffer is compacted about once per megabyte.
 const READ_CHUNK: usize = 1 << 20;
+
+/// Input bytes decoded speculatively in parallel at once.
+const BATCH: usize = 8 << 20;
+
+/// A decoded frame with its samples interleaved.
+struct Decoded {
+    number: u64,
+    variable_blocking: bool,
+    length: usize,
+    /// Samples per channel.
+    n: usize,
+    interleaved: Vec<i32>,
+}
+
+impl Decoded {
+    fn new(frame: DecodedFrame) -> Self {
+        let n = frame.channels.first().map_or(0, |c| c.len());
+        let mut interleaved = Vec::with_capacity(n * frame.channels.len());
+        for i in 0..n {
+            interleaved.extend(frame.channels.iter().map(|c| c[i]));
+        }
+        Self { number: frame.number, variable_blocking: frame.variable_blocking, length: frame.length, n, interleaved }
+    }
+}
 
 /// Comment holding the speaker mask of channel layouts other than the FLAC default.
 const CHANNEL_MASK_TAG: &str = "WAVEFORMATEXTENSIBLE_CHANNEL_MASK";
@@ -31,6 +61,11 @@ pub struct FlacReader<R: Read> {
     buf: Vec<u8>,
     /// Decode position in `buf`.
     pos: usize,
+    /// Stream offset of `buf[0]`.
+    base: u64,
+    /// Frames decoded ahead, by stream offset (ascending), and the offset up to which candidates were tried.
+    ahead: VecDeque<(u64, Decoded)>,
+    scanned_to: u64,
     eof: bool,
     window: usize,
     frames: u64,
@@ -135,6 +170,9 @@ impl<R: Read> FlacReader<R> {
             blocks,
             buf: Vec::new(),
             pos: 0,
+            base: 0,
+            ahead: VecDeque::new(),
+            scanned_to: 0,
             eof: false,
             window: WINDOW,
             frames: 0,
@@ -155,6 +193,7 @@ impl<R: Read> FlacReader<R> {
             return Ok(());
         }
         self.buf.drain(..self.pos);
+        self.base += self.pos as u64;
         self.pos = 0;
         let mut filled = self.buf.len();
         self.buf.resize(want + READ_CHUNK, 0);
@@ -173,6 +212,37 @@ impl<R: Read> FlacReader<R> {
         Ok(())
     }
 
+    /// Decodes every candidate frame start (sync code) in the next `BATCH` bytes, in parallel, into `ahead`.
+    fn decode_ahead(&mut self) -> Result<()> {
+        self.fill(BATCH)?;
+        let (buf, stream) = (&self.buf[self.pos..], self.stream);
+        let starts: Vec<usize> =
+            (0..buf.len().saturating_sub(1)).filter(|&i| buf[i] == 0xFF && buf[i + 1] & 0xFE == 0xF8).collect();
+        let start = self.base + self.pos as u64;
+        let decoded: Vec<(u64, Decoded)> = starts
+            .par_iter()
+            .filter_map(|&i| decode_frame(&buf[i..], stream).ok().map(|f| (start + i as u64, Decoded::new(f))))
+            .collect();
+        self.ahead = decoded.into();
+        self.scanned_to = start + buf.len() as u64;
+        Ok(())
+    }
+
+    /// The speculatively decoded frame starting at the decode position, if there is one.
+    fn take_ahead(&mut self) -> Result<Option<Decoded>> {
+        let at = self.base + self.pos as u64;
+        if at >= self.scanned_to {
+            self.decode_ahead()?;
+        }
+        while self.ahead.front().is_some_and(|(p, _)| *p < at) {
+            self.ahead.pop_front();
+        }
+        Ok(match self.ahead.front() {
+            Some((p, _)) if *p == at => self.ahead.pop_front().map(|(_, d)| d),
+            _ => None,
+        })
+    }
+
     /// Decodes the next frame into `pending`; false at the end of the stream.
     fn decode_next(&mut self) -> Result<bool> {
         let total = self.total();
@@ -180,13 +250,26 @@ impl<R: Read> FlacReader<R> {
         if total.is_some_and(|t| self.samples >= t) {
             return Ok(false);
         }
+        let frame = match self.take_ahead()? {
+            Some(frame) => frame,
+            // A frame cut off at the end of the batch (or the end of the stream): decode it in place.
+            None => match self.decode_here(total)? {
+                Some(frame) => Decoded::new(frame),
+                None => return Ok(false),
+            },
+        };
+        self.accept(frame, total)
+    }
+
+    /// Decodes the frame at the decode position sequentially, growing the window as needed; None at the end.
+    fn decode_here(&mut self, total: Option<u64>) -> Result<Option<DecodedFrame>> {
         let frame = loop {
             self.fill(self.window)?;
             if self.pos == self.buf.len() {
                 if let Some(t) = total {
                     return Err(IoError::Format(format!("FLAC stream ends after {} of {t} samples", self.samples)));
                 }
-                return Ok(false);
+                return Ok(None);
             }
             match decode_frame(&self.buf[self.pos..], self.stream) {
                 Ok(frame) => break frame,
@@ -195,6 +278,11 @@ impl<R: Read> FlacReader<R> {
                 Err(e) => return Err(IoError::Format(format!("FLAC frame {}: {e}", self.frames))),
             }
         };
+        Ok(Some(frame))
+    }
+
+    /// Checks a decoded frame against the stream so far and makes it the pending one.
+    fn accept(&mut self, frame: Decoded, total: Option<u64>) -> Result<bool> {
         if *self.variable_blocking.get_or_insert(frame.variable_blocking) != frame.variable_blocking {
             return Err(IoError::Format(format!("FLAC frame {}: blocking strategy changes", self.frames)));
         }
@@ -205,15 +293,12 @@ impl<R: Read> FlacReader<R> {
                 self.frames, frame.number
             )));
         }
-        let n = frame.channels[0].len();
+        let n = frame.n;
         if total.is_some_and(|t| self.samples + n as u64 > t) {
             return Err(IoError::Format("FLAC stream holds more samples than STREAMINFO states".into()));
         }
-        self.pending.clear();
+        self.pending = frame.interleaved;
         self.pending_pos = 0;
-        for i in 0..n {
-            self.pending.extend(frame.channels.iter().map(|c| c[i]));
-        }
         self.pos += frame.length;
         self.frames += 1;
         self.samples += n as u64;

@@ -13,7 +13,7 @@ Rust stable mit MSVC-Host unter Windows; `rust-toolchain.toml` verlangt `stable`
 | `flac-gpu` | Backend-Typen, `EvalJob`; Feature `opencl`: `opencl.rs` (Geräte, Puffer, Launches) und `kernels/opencl/evaluate.cl`; `tests/opencl_exact.rs` |
 | `flac-io` | WAV/RF64/WAVE_FORMAT_EXTENSIBLE, FLAC (Decoder aus `flac-core`), Raw-PCM, `PcmSource` |
 | `flac-runtime` | Optionen → `EncoderConfig`, Backend- und Kernel-Auflösung, Batch-Pipeline (Lese-Thread mit MD5, rayon-Pool), `--list-devices`-Bericht |
-| `app` (`flacgpu`) | clap-CLI; `-0`…`-11` werden vor clap zu `--level N` umgeschrieben |
+| `app` (`flacgpu`) | clap-CLI; `-0`…`-11` werden vor clap zu `--level N` umgeschrieben; `-l` wird vorher mit Hinweis abgelehnt (in flac/FLACCL die LPC-Ordnung) |
 
 Für Typprüfung ohne Zielrechner (Targets per `rustup target add`): `aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu` — `cargo clippy --workspace --lib --bins --target <t>` (ohne `--all-targets`/`--tests`: Criterions `alloca` braucht einen C-Cross-Compiler). Metal: `cargo clippy -p flacgpu --features metal --target aarch64-apple-darwin`.
 
@@ -77,4 +77,6 @@ Korpus (lokal, nicht verteilbar, nicht im Repo):
 | `truehd.wav` | `dolby-audiosphere-lossless…m2ts`, verlustfrei | 48 kHz/24 Bit, 8 Kanäle |
 | `dtsma-7.1-24-96.wav` | `DTS Master Audio, 7.1 channels, 24 bits, 96kHz.dtsma` | 96 kHz/24 Bit, 8 Kanäle |
 
-Die letzten drei sind mit ffmpeg erzeugt; Orte in `local/README.md`. Ein verteilbarer, versionierter Korpus fehlt noch.
+Die letzten drei sind mit ffmpeg erzeugt; Orte in `local/README.md`.
+
+Verteilbarer Korpus mit Prüfsummen (`app/tests/golden.rs`, im Repo, läuft mit `cargo test`): elf erzeugte Signale nach den Materialklassen des Plans (tonale Musik, klavierartiges Abklingen, dichtes Rauschen, sprachartige Silben mit Pausen, Fast-Stille, 5.1 mit fast stillem LFE, 24 Bit/96 kHz, 8 Bit, Wasted Bits, Vollaussteuerung, 3 Kanäle mit 20 in 24 Bit und krummer Länge), je 2–6 s. Sie entstehen nur aus Ganzzahlrauschen und `flac_core::encoding::dmath::cos` (kein `sin`/`powf` der Plattform) und sind daher überall bitgleich. Jedes Signal wird mit `-0`, `-3`, `-5`, `-8`, `-11 --lax`, `-8 --fast`, `-5 -b 1152` kodiert (CPU und jede gefundene GPU); verglichen wird die MD5 der Audiorahmen (ohne Metadaten, die Vendor-Zeichenkette trägt die Version) mit `app/tests/golden.txt`, ebenso die MD5 der Eingaben. Nach einer gewollten Änderung des Bitstroms: `FLACGPU_UPDATE_GOLDEN=1 cargo test -p flacgpu --release --test golden corpus_matches` und die geänderte Liste mit committen. Geprüft 2026-12-11: Windows x86-64 (CPU, RTX 4080, AMD-iGPU) und M4 Pro (NEON, Metal) liefern dieselben 88 Prüfsummen; die CI prüft damit bei jedem Push Windows/Linux × x86-64/ARM64. Echte, frei lizenzierte Musikaufnahmen enthält der Korpus nicht.

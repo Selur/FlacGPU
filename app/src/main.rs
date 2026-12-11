@@ -48,12 +48,13 @@ struct Cli {
     #[arg(required_unless_present_any = ["list_devices", "show_config"])]
     input: Option<PathBuf>,
 
-    /// Output FLAC file, or "-" for stdout (default: input with .flac extension; required for .flac input).
+    /// Output FLAC file, "-" for stdout, or nul (/dev/null) to discard (default: input with .flac extension;
+    /// required for .flac input).
     #[arg(short, long)]
     output: Option<PathBuf>,
 
     /// Compression level 0..=11.
-    #[arg(short = 'l', long, default_value_t = DEFAULT_LEVEL, value_parser = clap::value_parser!(u8).range(0..=MAX_LEVEL as i64))]
+    #[arg(long, default_value_t = DEFAULT_LEVEL, value_parser = clap::value_parser!(u8).range(0..=MAX_LEVEL as i64))]
     level: u8,
 
     /// Block size in samples (default: about 100 ms of audio).
@@ -138,6 +139,22 @@ struct Cli {
     /// Print the effective encoder configuration and exit.
     #[arg(long)]
     show_config: bool,
+}
+
+/// The system's null device as an output name (`nul` on Windows, `/dev/null` elsewhere), as FLACCL accepts it.
+fn is_null_device(path: &std::path::Path) -> bool {
+    if cfg!(windows) {
+        path.to_str().is_some_and(|p| p.eq_ignore_ascii_case("nul"))
+    } else {
+        path == std::path::Path::new("/dev/null")
+    }
+}
+
+/// The first `-l` option (`-l`, `-l12`, `-l4,12`) before a `--`: flacgpu has none, because flac and FLACCL use it
+/// for the LPC order while flacgpu once used it for the level, so it is rejected instead of guessed.
+fn lpc_order_short_option(args: impl Iterator<Item = String>) -> Option<String> {
+    args.take_while(|a| a != "--")
+        .find(|a| a.strip_prefix("-l").is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == ',')))
 }
 
 /// Rewrites "-N" level shorthands into "--level N".
@@ -237,6 +254,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     };
     let output = if output_path.as_os_str() == "-" {
         Output::Stdout
+    } else if is_null_device(&output_path) {
+        Output::Discard
     } else {
         let same = match (std::fs::canonicalize(&input), std::fs::canonicalize(&output_path)) {
             (Ok(a), Ok(b)) => a == b,
@@ -287,6 +306,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 }
 
 fn main() -> ExitCode {
+    if let Some(arg) = lpc_order_short_option(std::env::args().skip(1)) {
+        eprintln!(
+            "flacgpu: '{arg}': -l is the maximum LPC order in flac and FLACCL; flacgpu takes the level as -0..-11 or \
+             --level N and the maximum LPC order as --max-lpc-order N"
+        );
+        return ExitCode::from(2);
+    }
     let cli = Cli::parse_from(expand_level_shorthand(std::env::args()));
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,

@@ -360,6 +360,7 @@ name = "flac-io"
 version = "0.2.2"
 dependencies = [
  "flac-core",
+ "rayon",
  "thiserror",
 ]
 
@@ -385,6 +386,7 @@ dependencies = [
  "flac-core",
  "flac-io",
  "flac-runtime",
+ "md-5",
 ]
 
 [[package]]

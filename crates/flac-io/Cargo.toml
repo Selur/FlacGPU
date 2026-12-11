@@ -8,4 +8,5 @@ rust-version.workspace = true
 
 [dependencies]
 flac-core.workspace = true
+rayon.workspace = true
 thiserror.workspace = true
