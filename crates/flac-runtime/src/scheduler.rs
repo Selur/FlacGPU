@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "gpu")]
 use flac_core::encoding::frame::FramePlan;
-use flac_core::encoding::frame::{FrameFormat, SplitPlan, split_depth};
+#[cfg(feature = "gpu")]
+use flac_core::encoding::frame::SplitPlan;
+use flac_core::encoding::frame::{FrameFormat, split_depth};
 use flac_core::format::metadata::default_channel_mask;
 use flac_core::stream::{StreamParams, StreamWriter};
 use flac_core::{EncoderConfig, FrameEncoder};
