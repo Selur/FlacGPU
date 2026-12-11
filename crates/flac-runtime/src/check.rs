@@ -6,8 +6,8 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::md5fast::Md5;
 use flac_io::PcmSource;
-use md5::{Digest, Md5};
 
 use crate::scheduler::{Progress, md5_input};
 use crate::{Error, Result};
@@ -53,7 +53,7 @@ pub fn check(mut source: Box<dyn PcmSource>, progress: Progress) -> Result<Check
             md5.update(&bytes);
             let _ = to_reader.send(chunk);
         }
-        <[u8; 16]>::from(md5.finalize())
+        md5.finalize()
     });
     let mut samples = 0u64;
     let read = (|| -> Result<()> {

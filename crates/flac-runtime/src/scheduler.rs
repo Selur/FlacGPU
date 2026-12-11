@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::md5fast::Md5;
 #[cfg(feature = "gpu")]
 use flac_core::encoding::frame::FramePlan;
 #[cfg(feature = "gpu")]
@@ -15,7 +16,6 @@ use flac_core::format::metadata::default_channel_mask;
 use flac_core::stream::{StreamParams, StreamWriter};
 use flac_core::{EncoderConfig, FrameEncoder};
 use flac_io::{PcmFormat, PcmSource};
-use md5::{Digest, Md5};
 use rayon::prelude::*;
 
 use crate::configuration::Backend;
@@ -126,7 +126,7 @@ pub fn encode(
             pipeline.run(source.as_mut(), &mut writer, total, progress)?;
             let (s, b) = (writer.samples_written(), writer.bytes_written());
             writer.finish()?;
-            check_input_md5(pipeline.md5.take().map(|m| m.finalize().into()), expected_md5)?;
+            check_input_md5(pipeline.md5.take().map(|m| m.finalize()), expected_md5)?;
             (s, s.div_ceil(pipeline.cfg.block_size as u64), b)
         }
         Output::Discard => {
@@ -134,7 +134,7 @@ pub fn encode(
             pipeline.run(source.as_mut(), &mut writer, total, progress)?;
             let (s, b) = (writer.samples_written(), writer.bytes_written());
             writer.finish()?;
-            check_input_md5(pipeline.md5.take().map(|m| m.finalize().into()), expected_md5)?;
+            check_input_md5(pipeline.md5.take().map(|m| m.finalize()), expected_md5)?;
             (s, s.div_ceil(pipeline.cfg.block_size as u64), b)
         }
         Output::File { path, overwrite } => {
@@ -149,7 +149,7 @@ pub fn encode(
                 let mut writer = StreamWriter::new(file, &params)?;
                 pipeline.run(source.as_mut(), &mut writer, total, progress)?;
                 let (s, b) = (writer.samples_written(), writer.bytes_written());
-                let md5 = pipeline.md5.take().map(|m| m.finalize().into());
+                let md5 = pipeline.md5.take().map(|m| m.finalize());
                 check_input_md5(md5, expected_md5)?;
                 let (file, _) = writer.finish_seekable(md5)?;
                 let file = file.into_inner().map_err(|e| e.into_error())?;

@@ -19,6 +19,9 @@ flac-core.workspace = true
 flac-cpu.workspace = true
 flac-gpu.workspace = true
 flac-io.workspace = true
-md-5.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# Reference for the MD5 tests (md5fast.rs).
+md-5.workspace = true

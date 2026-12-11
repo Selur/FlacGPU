@@ -3,6 +3,7 @@
 pub mod check;
 pub mod configuration;
 pub mod hardware;
+mod md5fast;
 pub mod scheduler;
 
 pub use check::{CheckStats, Md5Check, check};
