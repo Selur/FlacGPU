@@ -22,21 +22,32 @@ pub struct RiceScratch {
     magnitudes: Vec<u32>,
     params: Vec<u8>,
     widths: Vec<u8>,
+    best_params: Vec<u8>,
+    best_widths: Vec<u8>,
     hints: Vec<u32>,
     lows: Vec<u32>,
     exact_sums: Vec<[u64; 3]>,
 }
 
-/// Rice parameter with the lowest estimate `n*(k+1) + (sum >> k)`.
+/// Rice parameter with the lowest estimate `n*(k+1) + (sum >> k)`; ties keep the lower parameter.
+#[inline]
 fn estimate_param(sum: u64, n: u64) -> (u32, u64) {
     if n == 0 {
         return (0, 0);
     }
-    let mean = sum / n;
+    // Partition lengths are powers of two except for the first partition and odd block sizes.
+    let mean = if n.is_power_of_two() { sum >> n.trailing_zeros() } else { sum / n };
     let k0 = if mean == 0 { 0 } else { 63 - mean.leading_zeros() };
     let lo = k0.saturating_sub(1);
     let hi = (k0 + 1).min(MAX_RICE_PARAM);
-    (lo..=hi).map(|k| (k, n * (k as u64 + 1) + (sum >> k))).min_by_key(|&(_, c)| c).unwrap()
+    let mut best = (lo, n * (lo as u64 + 1) + (sum >> lo));
+    for k in lo + 1..=hi {
+        let c = n * (k as u64 + 1) + (sum >> k);
+        if c < best.1 {
+            best = (k, c);
+        }
+    }
+    best
 }
 
 /// Two's-complement width needed to store every residual of a partition verbatim.
@@ -73,7 +84,8 @@ fn partition_lower_bound(n: u64, sum: u64, width: u32) -> u64 {
         n
     } else {
         let a = sum + n;
-        let j = 63 - (a / n).leading_zeros();
+        let q = if n.is_power_of_two() { a >> n.trailing_zeros() } else { a / n };
+        let j = 63 - q.leading_zeros();
         (j.saturating_sub(1)..=(j + 1).min(MAX_RICE_PARAM))
             .map(|k| n * (k as u64 + 1) + (a.saturating_sub(n << k) >> k))
             .min()
@@ -225,41 +237,45 @@ impl RiceScratch {
             return (bits < cutoff).then_some(bits);
         }
 
+        // Every order is coded exactly: the lower bound rarely rules one out here and costs more than it saves.
         let mut best_bits = u64::MAX;
+        let mut best_po = top;
         for po in (bottom..=top).rev() {
-            // Ties go to the lower order, so an order is skipped only if it is provably worse.
-            if pruning || best_bits != u64::MAX {
-                let bound = self.lower_bound(po, block_size, order);
-                if bound >= cutoff || bound > best_bits {
-                    continue;
-                }
-            }
             let bits = self.exact_for_order(kernels, order, po, block_size);
+            // Ties go to the lower order.
             if bits <= best_bits {
                 best_bits = bits;
-                self.store(out, po);
+                best_po = po;
+                std::mem::swap(&mut self.params, &mut self.best_params);
+                std::mem::swap(&mut self.widths, &mut self.best_widths);
             }
         }
-        (best_bits < cutoff).then_some(best_bits)
+        if best_bits >= cutoff {
+            return None;
+        }
+        std::mem::swap(&mut self.params, &mut self.best_params);
+        std::mem::swap(&mut self.widths, &mut self.best_widths);
+        self.store(out, best_po);
+        Some(best_bits)
     }
 
     /// Exact coding at partition order `po`; fills `params/widths`.
     fn exact_for_order(&mut self, kernels: &dyn DspKernels, order: usize, po: u32, block_size: usize) -> u64 {
-        self.params.clear();
-        self.widths.clear();
         let len = block_size >> po;
         let range = level(po);
         let count = range.len();
-        self.hints.clear();
-        self.lows.clear();
+        self.hints.resize(count, 0);
+        self.lows.resize(count, 0);
         for (p, i) in range.clone().enumerate() {
             let n = if p == 0 { len - order } else { len };
             let k_hint = estimate_param(self.sums[i], n as u64).0;
-            self.hints.push(k_hint);
-            self.lows.push(exact_low_param(k_hint));
+            self.hints[p] = k_hint;
+            self.lows[p] = exact_low_param(k_hint);
         }
         self.exact_sums.resize(count, [0; 3]);
         kernels.rice_sums3(&self.folded, len - order, len, &self.lows, &mut self.exact_sums);
+        self.params.resize(count, 0);
+        self.widths.resize(count, 0);
         let mut data_bits = 0u64;
         let mut max_k = 0u32;
         for (p, i) in range.enumerate() {
@@ -269,8 +285,8 @@ impl RiceScratch {
             if k != ESCAPE {
                 max_k = max_k.max(k as u32);
             }
-            self.params.push(k);
-            self.widths.push(width);
+            self.params[p] = k;
+            self.widths[p] = width;
             data_bits += bits;
         }
         let param_bits = if max_k <= MAX_RICE_PARAM_METHOD0 { 4 } else { 5 };
