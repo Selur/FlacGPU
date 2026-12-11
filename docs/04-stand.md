@@ -224,6 +224,10 @@ Die exakte Partitionsordnungssuche kostet in Stufe 8 über die Hälfte der Zeit 
 
 `in_flight` = 2 wie bei OpenCL, mit der GPU-Zeit des Command Buffers (`GPUStartTime`/`GPUEndTime`) als Gerätezeit: `--backend metal` unverändert (truehd Stufe 8 0,33/0,33 s, movie 0,77/0,76 s; das Hochladen ist bei gemeinsamem Speicher nur eine Kopie), `auto` deutlich langsamer (truehd 0,30 → 0,42 s, movie 0,55 → 0,94 s). Die GPU-Zeit allein (eine Auswertung in Flug) ändert `auto` nicht (gleiche Bytes, Zeiten im Rauschen, Stufe 11 eher langsamer). Metal bleibt bei einer Auswertung und ohne Zeitmeldung.
 
+## fsync im Hintergrund während des Kodierens (2026-12-11, verworfen)
+
+Idee: ein Thread ruft alle N MB `sync_data` auf einem zweiten Handle der Ausgabedatei auf, damit das abschließende `sync_all` vor dem Umbenennen nur den Rest schreibt (bytegleich). Windows (100-min-Datei, je 5 Läufe abwechselnd, N = 32 MB gegen ohne Zwischen-Flush): `-0` 1,73–1,93 gegen 2,07–2,10 s, `-5` 2,03–2,33 gegen 2,33–2,51 s (≈ 0,3 s schneller), aber `-8` 3,89–4,07 s mit Ausreißern 6,4 und 13,6 s gegen stabil 3,83–4,15 s, `-8 --fast` Ausreißer bis 4,68 s gegen 2,41–2,49 s (`FlushFileBuffers` scheint die laufenden Schreibzugriffe des GPU-Pfads zu blockieren); 128/256/1024 MB ohne klaren Gewinn. CachyOS (i7-3615QM, SSD, 10 min Eingabe): kein Unterschied (`-0` 0,42 s, `-5` 1,55–1,59 s, `-8` 19,0 s mit und ohne). Das fsync am Ende kostet unter Windows bei `-8` etwa 0,45–0,8 s; `--no-fsync` bleibt der Weg, es zu sparen.
+
 ## Mehrere Eingaben und `-l` (2026-12-11)
 
 - Beliebig viele Eingaben nacheinander (Kodieren, `-t`, `--benchmark`); ein Fehler wird gemeldet und die nächste Datei folgt, am Ende „N files, M ok, K failed“ und Code 1, falls eine scheiterte. `-o` (außer `nul`), stdin `-` und `--raw` nur mit einer Eingabe. Fehlermeldungen nennen den Pfad genau einmal.
