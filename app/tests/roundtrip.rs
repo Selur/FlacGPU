@@ -420,3 +420,93 @@ fn lpc_order_short_option_sets_the_maximum_order() {
         assert!(msg.contains("only the maximum order"), "{args:?}: {msg}");
     }
 }
+
+/// ffmpeg for the seek test ($FLACGPU_REF_FFMPEG, else `ffmpeg` on PATH), if it runs. Unlike libFLAC it relies on
+/// the frame headers' numbers and the seek table when seeking, so it catches errors libFLAC tolerates.
+fn reference_ffmpeg() -> Option<PathBuf> {
+    let path = std::env::var("FLACGPU_REF_FFMPEG").map(PathBuf::from).unwrap_or_else(|_| "ffmpeg".into());
+    let ok = Command::new(&path).arg("-version").output().is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("skipping the ffmpeg part: ffmpeg not found (set FLACGPU_REF_FFMPEG)");
+    }
+    ok.then_some(path)
+}
+
+/// Seeking in fixed and variable-blocksize output with `flac --skip/--until` and, if present, ffmpeg `-ss`: every
+/// range decodes to exactly the input, also at block and split boundaries. The signal switches between quiet and
+/// loud passages every 700 samples so that the variable-blocksize encoder really splits blocks.
+#[test]
+fn reference_decoder_seeks_correctly() {
+    if !reference_available() {
+        return;
+    }
+    let dir = work_dir();
+    let wav = dir.join("seek.wav");
+    let (frames, channels) = (44_100 * 3 + 517, 2usize);
+    let mut rng = Rng(0x5EE4_2026_1211);
+    let mut samples = Vec::with_capacity(frames * channels);
+    for i in 0..frames {
+        let loud = (i / 700) % 3 == 0;
+        let tone = ((i as f64 * if loud { 0.09 } else { 0.013 }).sin() * if loud { 12_000.0 } else { 300.0 }) as i32;
+        for c in 0..channels {
+            samples.push(tone + rng.signed(if loud { 9 } else { 3 }) + c as i32 * 7);
+        }
+    }
+    write_wav(&wav, 44_100, channels as u32, 16, 16, &samples);
+    for (name, extra) in [("fixed", &[][..] as &[&str]), ("variable", &["--variable-blocksize"][..])] {
+        let flac = dir.join(format!("seek-{name}.flac"));
+        let status = Command::new(env!("CARGO_BIN_EXE_flacgpu"))
+            .arg(&wav)
+            .arg("-o")
+            .arg(&flac)
+            .args(["-f", "-q", "-5"])
+            .args(extra)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}: encode");
+        // STREAMINFO (payload from byte 8): minimum and maximum block size; variable output must really vary.
+        let data = std::fs::read(&flac).unwrap();
+        let (min_block, max_block) = (u16::from_be_bytes([data[8], data[9]]), u16::from_be_bytes([data[10], data[11]]));
+        if name == "variable" {
+            assert!(min_block < max_block, "no split was made: block sizes {min_block}..{max_block}");
+        }
+        for start in [0usize, 1, 511, 512, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 4097, 9000, 70_001, frames - 300] {
+            for len in [1usize, 700, 5000] {
+                let len = len.min(frames - start);
+                let out = Command::new(reference_flac())
+                    .args(["-d", "-c", "-s", "--force-raw-format", "--endian=little", "--sign=signed"])
+                    .arg(format!("--skip={start}"))
+                    .arg(format!("--until=+{len}"))
+                    .arg(&flac)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{name} {start}+{len}: {}", String::from_utf8_lossy(&out.stderr));
+                let got: Vec<i32> =
+                    out.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as i32).collect();
+                let want = &samples[start * channels..(start + len) * channels];
+                assert!(got == want, "{name}: samples {start}..{} differ after seeking", start + len);
+            }
+        }
+        // ffmpeg seeks by time: starts at multiples of 441 samples (10 ms) are exact in its microsecond timestamps.
+        if let Some(ffmpeg) = reference_ffmpeg() {
+            for start in [441usize, 3969, 4410, 8820, 41_013, 70_560, 131_859] {
+                let out = Command::new(&ffmpeg)
+                    .args([
+                        "-v",
+                        "error",
+                        "-ss",
+                        &format!("{}.{:05}", start / 44_100, (start % 44_100) * 100_000 / 44_100),
+                    ])
+                    .arg("-i")
+                    .arg(&flac)
+                    .args(["-f", "s16le", "-"])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{name} ffmpeg {start}: {}", String::from_utf8_lossy(&out.stderr));
+                let got: Vec<i32> =
+                    out.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as i32).collect();
+                assert!(got == samples[start * channels..], "{name}: ffmpeg output after seeking to {start} differs");
+            }
+        }
+    }
+}
