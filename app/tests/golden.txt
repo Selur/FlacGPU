@@ -17,7 +17,7 @@ fullscale -5 --variable-blocksize 4b3826026b95a45e8892c389811cde08
 fullscale -5 -b 1152 4e734d2e2a5a6a719456847eb743cf25
 fullscale -8 1db7fc7d48f0f737c5c09b7d5287bb11
 fullscale -8 --fast 7b1c4d749283bd24271008712d8892ba
-fullscale -8 --variable-blocksize c35fccf4a5118f0fc32f1b5e11bf7d84
+fullscale -8 --variable-blocksize 7979021236218041172f45ed215ca3bf
 fullscale input 1407c71ad6ad1c82e5b489398b829015
 hires96 -0 dc44b802a2a962dc43a74e2f0020efbc
 hires96 -11 --lax ba808fe7f7f3c88ff76b4f78f45e8049
@@ -77,7 +77,7 @@ silence44 -5 --variable-blocksize cfdc2b0cb216303878cd7660bdd6d402
 silence44 -5 -b 1152 b10b2a3e04422b5f087fb3562f4adb10
 silence44 -8 c5aee1e649c7f266abcd58d685b4ac63
 silence44 -8 --fast 9b4421d635ba060ca8714f0952d86a3c
-silence44 -8 --variable-blocksize 951f1271a12bdf1a03dca20f55483246
+silence44 -8 --variable-blocksize b440548de83c4bb23cb09d2c4893f66c
 silence44 input 94e89929514e9bf189cf2a64d71af432
 speech16k -0 d74b6dcf4bd6740f9ac07ad47396fe6c
 speech16k -11 --lax e9de9b84e50907f5e8b6f7303eb8e4eb
@@ -87,7 +87,7 @@ speech16k -5 --variable-blocksize 6fafd5b6b1936f432ef5ad9637dedd13
 speech16k -5 -b 1152 7fe5ff211f306a919e9a4f731b08cc2a
 speech16k -8 11f9e2a0073d7c3ef90b905086f59260
 speech16k -8 --fast 4bdf5afb35fec56a4216d592bebffff3
-speech16k -8 --variable-blocksize 825db208b2c51e90e8e3b128a9ddedd0
+speech16k -8 --variable-blocksize 9561b5902bead9e5d61bae750fce5145
 speech16k input c0628a5626f8b28d5798f2fb8e6c6923
 surround51 -0 d80586ef992d9a324d978694cec881b4
 surround51 -11 --lax 49875a10049d73fa74fad37bb2a31451
