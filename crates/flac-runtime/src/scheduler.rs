@@ -531,7 +531,7 @@ impl Pipeline {
                     self.analyze_batch(&encoders, &batch, frame_number, &mut work);
                     let _ = recycle.send(batch);
                     let t1 = Instant::now();
-                    work.gather()?;
+                    self.pool.install(|| work.gather())?;
                     timing.phases[0] += t1 - t0;
                     timing.phases[1] += t1.elapsed();
                     work.host_time = t0.elapsed();
@@ -684,9 +684,13 @@ struct GpuWork {
     first_frame: u64,
     /// Signals of all candidates, concatenated.
     samples: Vec<i32>,
-    jobs: Vec<flac_gpu::EvalJob>,
+    jobs: flac_gpu::JobList,
     /// `jobs[starts[i]..starts[i + 1]]` belong to frame `i`.
     starts: Vec<usize>,
+    /// Jobs of each frame, built in parallel before they are appended to `jobs`.
+    frame_jobs: Vec<flac_gpu::JobList>,
+    /// First sample of each frame's signals in `samples`.
+    offsets: Vec<u32>,
     results: Vec<u64>,
     /// Input channels of the batch, kept only for `--verify`.
     input: Vec<Vec<i32>>,
@@ -699,31 +703,66 @@ struct GpuWork {
 #[cfg(feature = "gpu")]
 impl GpuWork {
     /// Flattens the candidates of all plans into `samples`, `jobs` and `starts`, in `FrameEncoder::finish` order.
+    /// Call it inside the thread pool: every frame copies its signals and builds its jobs in parallel.
     fn gather(&mut self) -> Result<()> {
-        self.samples.clear();
         self.jobs.clear();
         self.starts.clear();
         self.error = None;
-        for plan in &self.plans[..self.frames] {
+        let plans = &self.plans[..self.frames];
+        // Sample range of each frame in `samples`.
+        self.offsets.clear();
+        let mut total = 0usize;
+        for plan in plans {
+            self.offsets.push(u32::try_from(total).map_err(|_| Error::Gpu("batch too large".into()))?);
+            total += signals_with_candidates(plan).map(|s| s.samples.len()).sum::<usize>();
+        }
+        u32::try_from(total).map_err(|_| Error::Gpu("batch too large".into()))?;
+        // Every element is overwritten below, so a reused buffer needs no clearing.
+        self.samples.resize(total, 0);
+        self.samples.truncate(total);
+        let mut regions = Vec::with_capacity(plans.len());
+        let mut rest = self.samples.as_mut_slice();
+        for (i, &start) in self.offsets.iter().enumerate() {
+            let end = self.offsets.get(i + 1).map_or(total, |&e| e as usize);
+            let (region, tail) = rest.split_at_mut(end - start as usize);
+            regions.push(region);
+            rest = tail;
+        }
+        self.frame_jobs.resize_with(self.frames.max(self.frame_jobs.len()), Default::default);
+        let offsets = &self.offsets;
+        self.frame_jobs[..self.frames].par_iter_mut().zip(regions).enumerate().try_for_each(
+            |(i, (list, region))| {
+                list.clear();
+                let mut offset = offsets[i];
+                let mut pos = 0;
+                for signal in signals_with_candidates(&plans[i]) {
+                    let len = signal.samples.len();
+                    region[pos..pos + len].copy_from_slice(&signal.samples);
+                    let peak = flac_gpu::peak(&signal.samples);
+                    for c in &signal.candidates {
+                        let (coefs, shift) = c.predictor();
+                        list.push(offset, len as u32, peak, shift, &coefs[..c.kind.order()])
+                            .map_err(|e| Error::Gpu(e.0))?;
+                    }
+                    offset += len as u32;
+                    pos += len;
+                }
+                Ok::<(), Error>(())
+            },
+        )?;
+        for list in &self.frame_jobs[..self.frames] {
             self.starts.push(self.jobs.len());
-            for &slot in &plan.active {
-                let signal = &plan.slots[slot];
-                if signal.candidates.is_empty() {
-                    continue;
-                }
-                let offset = u32::try_from(self.samples.len()).map_err(|_| Error::Gpu("batch too large".into()))?;
-                self.samples.extend_from_slice(&signal.samples);
-                let peak = flac_gpu::peak(&signal.samples);
-                let n = signal.samples.len() as u32;
-                for c in &signal.candidates {
-                    let (coefs, shift) = c.predictor();
-                    self.jobs.push(flac_gpu::EvalJob::new(offset, n, peak, c.kind.order() as u32, shift, coefs));
-                }
-            }
+            self.jobs.append(list).map_err(|e| Error::Gpu(e.0))?;
         }
         self.starts.push(self.jobs.len());
         Ok(())
     }
+}
+
+/// The signals of `plan` that have candidates, in `FrameEncoder::finish` order.
+#[cfg(feature = "gpu")]
+fn signals_with_candidates(plan: &FramePlan) -> impl Iterator<Item = &flac_core::encoding::predictor::ChannelPlan> {
+    plan.active.iter().map(|&slot| &plan.slots[slot]).filter(|s| !s.candidates.is_empty())
 }
 
 /// Per-phase wall time of the GPU path, printed when `FLACGPU_TIMING` is set.

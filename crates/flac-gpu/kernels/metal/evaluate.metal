@@ -27,9 +27,10 @@ kernel void evaluate(device const int *samples [[buffer(0)]],
                      device uint *scratch [[buffer(2)]],
                      device ulong *results [[buffer(3)]],
                      constant Params &params [[buffer(4)]],
+                     device const short *coef_stream [[buffer(5)]],
                      uint lid [[thread_position_in_threadgroup]],
                      uint g [[threadgroup_position_in_grid]]) {
     EVALUATE_LOCALS
-    evaluate_body(samples, jobs, scratch, results, params.first_job, params.scratch_stride, params.min_po,
+    evaluate_body(samples, jobs, coef_stream, scratch, results, params.first_job, params.scratch_stride, params.min_po,
                   params.max_po, params.exact_all, lid, g, EVALUATE_LOCAL_ARGS);
 }

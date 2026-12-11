@@ -13,7 +13,7 @@ use opencl3::platform::get_platforms;
 use opencl3::program::Program;
 use opencl3::types::{CL_BLOCKING, CL_NON_BLOCKING, cl_uint};
 
-use crate::{BackendKind, DeviceInfo, EvalJob, GpuError, PartitionLimits};
+use crate::{BackendKind, DeviceInfo, EvalJob, GpuError, JobList, PartitionLimits};
 
 const ENTRY: &str = include_str!("../kernels/opencl/evaluate.cl");
 
@@ -107,6 +107,7 @@ pub struct OpenClEvaluator {
     max_alloc: u64,
     samples: Grow<i32>,
     jobs: Grow<EvalJob>,
+    coefs: Grow<i16>,
     scratch: Grow<u32>,
     results: Grow<u64>,
 }
@@ -157,6 +158,7 @@ impl OpenClEvaluator {
             max_alloc,
             samples: Grow::new(CL_MEM_READ_ONLY),
             jobs: Grow::new(CL_MEM_READ_ONLY),
+            coefs: Grow::new(CL_MEM_READ_ONLY),
             scratch: Grow::new(CL_MEM_READ_WRITE),
             results: Grow::new(CL_MEM_WRITE_ONLY),
         })
@@ -171,10 +173,11 @@ impl crate::Evaluator for OpenClEvaluator {
     fn evaluate(
         &mut self,
         samples: &[i32],
-        jobs: &[EvalJob],
+        list: &JobList,
         limits: PartitionLimits,
         results: &mut Vec<u64>,
     ) -> Result<(), GpuError> {
+        let (jobs, coefs) = (list.jobs(), list.coef_stream());
         results.clear();
         results.resize(jobs.len(), 0);
         if jobs.is_empty() {
@@ -197,10 +200,16 @@ impl crate::Evaluator for OpenClEvaluator {
         let jobs_buf = self.jobs.ensure(&self.context, jobs.len())?;
         unsafe { self.queue.enqueue_write_buffer(jobs_buf, CL_NON_BLOCKING, 0, jobs, &[]) }
             .map_err(err("uploading jobs"))?;
+        let coefs_buf = self.coefs.ensure(&self.context, coefs.len())?;
+        if !coefs.is_empty() {
+            unsafe { self.queue.enqueue_write_buffer(coefs_buf, CL_NON_BLOCKING, 0, coefs, &[]) }
+                .map_err(err("uploading coefficients"))?;
+        }
         self.scratch.ensure(&self.context, per_launch * stride)?;
         self.results.ensure(&self.context, jobs.len())?;
 
         let (samples_buf, jobs_buf) = (self.samples.buffer.as_ref().unwrap(), self.jobs.buffer.as_ref().unwrap());
+        let coefs_buf = self.coefs.buffer.as_ref().unwrap();
         let (scratch_buf, results_buf) = (self.scratch.buffer.as_ref().unwrap(), self.results.buffer.as_ref().unwrap());
         let (min_po, max_po, exact) =
             (limits.min_order as cl_uint, limits.max_order as cl_uint, limits.exact_all as cl_uint);
@@ -214,6 +223,7 @@ impl crate::Evaluator for OpenClEvaluator {
                 ExecuteKernel::new(&self.kernel)
                     .set_arg(samples_buf)
                     .set_arg(jobs_buf)
+                    .set_arg(coefs_buf)
                     .set_arg(scratch_buf)
                     .set_arg(results_buf)
                     .set_arg(&first_arg)

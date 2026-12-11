@@ -58,32 +58,103 @@ impl fmt::Display for GpuError {
 
 impl std::error::Error for GpuError {}
 
-/// One candidate: integer predictor over a signal in the shared sample buffer. Layout matches the kernels.
+/// Header of one candidate: integer predictor over a signal in the shared sample buffer, its coefficients in the
+/// job list's coefficient stream. Layout matches `Job` in the kernels.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct EvalJob {
     /// Index of the signal's first sample in the sample buffer.
     pub offset: u32,
+    /// Index of the first coefficient in the coefficient stream.
+    pub coef_start: u32,
     /// Block size.
     pub n: u32,
-    pub order: u32,
-    pub shift: u32,
-    /// 1 when 32-bit arithmetic is exact for this predictor and signal (set by `new`).
-    pub narrow: u32,
-    pub coefs: [i32; 32],
+    /// Order in bits 0..8, quantization shift in bits 8..16, bit 16 set when 32-bit arithmetic is exact.
+    packed: u32,
 }
 
 impl EvalJob {
-    /// Job for a predictor over a signal whose largest absolute sample is `peak`.
-    pub fn new(offset: u32, n: u32, peak: u32, order: u32, shift: u32, coefs: [i32; 32]) -> Self {
-        let coef_sum: u64 = coefs[..order as usize].iter().map(|c| c.unsigned_abs() as u64).sum();
-        // Every partial sum is at most coef_sum * peak and the residual at most (coef_sum + 1) * peak.
-        let narrow = ((coef_sum + 1) * peak as u64) < (1u64 << 31);
-        Self { offset, n, order, shift, narrow: narrow as u32, coefs }
+    pub fn order(&self) -> u32 {
+        self.packed & 0xFF
+    }
+
+    pub fn shift(&self) -> u32 {
+        (self.packed >> 8) & 0xFF
+    }
+
+    /// True when 32-bit arithmetic is exact for this predictor and signal.
+    pub fn narrow(&self) -> bool {
+        self.packed & (1 << 16) != 0
     }
 }
 
-/// Largest absolute sample of a signal (input of `EvalJob::new`).
+/// The candidates of one evaluation: a 16-byte header per job and the coefficients of all jobs as 16-bit values,
+/// each job's up to its order (FLAC coefficients have at most 15 bits).
+#[derive(Clone, Debug, Default)]
+pub struct JobList {
+    jobs: Vec<EvalJob>,
+    coefs: Vec<i16>,
+}
+
+impl JobList {
+    pub fn clear(&mut self) {
+        self.jobs.clear();
+        self.coefs.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    pub fn jobs(&self) -> &[EvalJob] {
+        &self.jobs
+    }
+
+    /// The coefficient stream (`EvalJob::coef_start` indexes it).
+    pub fn coef_stream(&self) -> &[i16] {
+        &self.coefs
+    }
+
+    /// Coefficients of job `i`.
+    pub fn coefs(&self, i: usize) -> &[i16] {
+        let job = &self.jobs[i];
+        &self.coefs[job.coef_start as usize..(job.coef_start + job.order()) as usize]
+    }
+
+    /// Adds a predictor (`coefs.len()` is its order, at most 32) over the signal at `offset` of `n` samples whose
+    /// largest absolute sample is `peak`.
+    pub fn push(&mut self, offset: u32, n: u32, peak: u32, shift: u32, coefs: &[i32]) -> Result<(), GpuError> {
+        if coefs.len() > 32 || shift > 0xFF {
+            return Err(GpuError(format!("predictor order {} or shift {shift} out of range", coefs.len())));
+        }
+        let coef_start = u32::try_from(self.coefs.len()).map_err(|_| GpuError("job list too large".into()))?;
+        for &c in coefs {
+            let c = i16::try_from(c).map_err(|_| GpuError(format!("coefficient {c} does not fit 16 bits")))?;
+            self.coefs.push(c);
+        }
+        let coef_sum: u64 = coefs.iter().map(|c| c.unsigned_abs() as u64).sum();
+        // Every partial sum is at most coef_sum * peak and the residual at most (coef_sum + 1) * peak.
+        let narrow = ((coef_sum + 1) * peak as u64) < (1u64 << 31);
+        let packed = coefs.len() as u32 | shift << 8 | (narrow as u32) << 16;
+        self.jobs.push(EvalJob { offset, coef_start, n, packed });
+        Ok(())
+    }
+
+    /// Appends the jobs of `other`; its sample offsets must already refer to this list's sample buffer.
+    pub fn append(&mut self, other: &JobList) -> Result<(), GpuError> {
+        let base = u32::try_from(self.coefs.len()).map_err(|_| GpuError("job list too large".into()))?;
+        base.checked_add(other.coefs.len() as u32).ok_or_else(|| GpuError("job list too large".into()))?;
+        self.coefs.extend_from_slice(&other.coefs);
+        self.jobs.extend(other.jobs.iter().map(|j| EvalJob { coef_start: j.coef_start + base, ..*j }));
+        Ok(())
+    }
+}
+
+/// Largest absolute sample of a signal (input of `JobList::push`).
 pub fn peak(samples: &[i32]) -> u32 {
     samples.iter().fold(0u32, |m, &x| m.max(x.unsigned_abs()))
 }
@@ -107,7 +178,7 @@ pub trait Evaluator: Send {
     fn evaluate(
         &mut self,
         samples: &[i32],
-        jobs: &[EvalJob],
+        jobs: &JobList,
         limits: PartitionLimits,
         results: &mut Vec<u64>,
     ) -> Result<(), GpuError>;

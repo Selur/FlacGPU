@@ -5,7 +5,7 @@ use flac_core::DspKernels;
 use flac_core::ScalarKernels;
 use flac_core::encoding::rice::{PartitionSearch, RiceScratch};
 use flac_core::format::subframe::RiceCoding;
-use flac_gpu::{EvalJob, Evaluator, NOT_ENCODABLE, PartitionLimits};
+use flac_gpu::{Evaluator, JobList, NOT_ENCODABLE, PartitionLimits};
 
 struct Rng(u64);
 impl Rng {
@@ -20,10 +20,12 @@ impl Rng {
     }
 }
 
-fn reference(samples: &[i32], job: &EvalJob, limits: PartitionLimits) -> u64 {
-    let order = job.order as usize;
+fn reference(samples: &[i32], jobs: &JobList, i: usize, limits: PartitionLimits) -> u64 {
+    let job = &jobs.jobs()[i];
+    let order = job.order() as usize;
+    let coefs: Vec<i32> = jobs.coefs(i).iter().map(|&c| c as i32).collect();
     let mut residual = vec![0; samples.len() - order];
-    if !ScalarKernels.lpc_residual(samples, &job.coefs[..order], job.shift, &mut residual) {
+    if !ScalarKernels.lpc_residual(samples, &coefs, job.shift(), &mut residual) {
         return NOT_ENCODABLE;
     }
     let search =
@@ -48,7 +50,7 @@ fn check(gpu: &mut dyn Evaluator) {
     eprintln!("device: {} {}", gpu.device().backend, gpu.device().name);
     let mut rng = Rng(0x5EED_F1AC);
     let mut samples = Vec::new();
-    let mut jobs = Vec::new();
+    let mut jobs = JobList::default();
     let mut signals = Vec::new();
     for (n, bits) in
         [(4096u32, 16u32), (4096, 17), (4608, 24), (1000, 16), (192, 25), (17, 16), (16384, 16), (4096, 31)]
@@ -73,7 +75,7 @@ fn check(gpu: &mut dyn Evaluator) {
             let mut coefs = [0; 32];
             coefs[..f.len()].copy_from_slice(f);
             if (f.len() as u32) < n {
-                jobs.push(EvalJob::new(*offset, n, flac_gpu::peak(sig), f.len() as u32, 0, coefs));
+                jobs.push(*offset, n, flac_gpu::peak(sig), 0, &coefs[..f.len()]).unwrap();
             }
         }
         for _ in 0..12 {
@@ -87,7 +89,7 @@ fn check(gpu: &mut dyn Evaluator) {
                 *c = rng.signed(precision);
             }
             let shift = (rng.next() % 16) as u32;
-            jobs.push(EvalJob::new(*offset, n, flac_gpu::peak(sig), order, shift, coefs));
+            jobs.push(*offset, n, flac_gpu::peak(sig), shift, &coefs[..order as usize]).unwrap();
         }
     }
     for limits in [
@@ -99,11 +101,11 @@ fn check(gpu: &mut dyn Evaluator) {
         let mut got = Vec::new();
         gpu.evaluate(&samples, &jobs, limits, &mut got).unwrap();
         let mut invalid = 0;
-        for (i, job) in jobs.iter().enumerate() {
+        for (i, job) in jobs.jobs().iter().enumerate() {
             let sig = &samples[job.offset as usize..(job.offset + job.n) as usize];
-            let want = reference(sig, job, limits);
+            let want = reference(sig, &jobs, i, limits);
             invalid += (want == NOT_ENCODABLE) as usize;
-            assert_eq!(got[i], want, "job {i} (n {} order {} shift {}) {limits:?}", job.n, job.order, job.shift);
+            assert_eq!(got[i], want, "job {i} (n {} order {} shift {}) {limits:?}", job.n, job.order(), job.shift());
         }
         eprintln!("{limits:?}: {} jobs, {invalid} not encodable", jobs.len());
     }
@@ -124,7 +126,7 @@ fn throughput() {
             ((20000.0 * phase.sin()) as i32) + rng.signed(8) + (i % 3) as i32
         }));
     }
-    let mut jobs = Vec::new();
+    let mut jobs = JobList::default();
     for s in 0..64u32 {
         let sig = &samples[(s * n) as usize..((s + 1) * n) as usize];
         for k in 0..640u32 {
@@ -133,7 +135,7 @@ fn throughput() {
             for c in coefs.iter_mut().take(order as usize) {
                 *c = rng.signed(12) / 8;
             }
-            jobs.push(EvalJob::new(s * n, n, flac_gpu::peak(sig), order, 12, coefs));
+            jobs.push(s * n, n, flac_gpu::peak(sig), 12, &coefs[..order as usize]).unwrap();
         }
     }
     for kind in flac_gpu::compiled_backends() {
@@ -171,7 +173,7 @@ fn large_batches_match_cpu_reference() {
             ((12000.0 * phase.sin()) as i32) + rng.signed(6) + (i % 5) as i32
         }));
     }
-    let mut jobs = Vec::new();
+    let mut jobs = JobList::default();
     for s in 0..signals {
         let sig = &samples[(s * n) as usize..((s + 1) * n) as usize];
         for k in 0..500u32 {
@@ -185,7 +187,7 @@ fn large_batches_match_cpu_reference() {
                 }
             }
             let shift = if order == 2 { 0 } else { 10 };
-            jobs.push(EvalJob::new(s * n, n, flac_gpu::peak(sig), order, shift, coefs));
+            jobs.push(s * n, n, flac_gpu::peak(sig), shift, &coefs[..order as usize]).unwrap();
         }
     }
     for device in flac_gpu::list_devices() {
@@ -196,12 +198,12 @@ fn large_batches_match_cpu_reference() {
             let mut got = Vec::new();
             gpu.evaluate(&samples, &jobs, limits, &mut got).unwrap();
             let mut wrong = 0;
-            for (i, job) in jobs.iter().enumerate() {
+            for (i, job) in jobs.jobs().iter().enumerate() {
                 let sig = &samples[job.offset as usize..(job.offset + job.n) as usize];
-                let want = reference(sig, job, limits);
+                let want = reference(sig, &jobs, i, limits);
                 if got[i] != want {
                     if wrong < 3 {
-                        eprintln!("{} job {i} order {}: gpu {} cpu {want}", device.name, job.order, got[i]);
+                        eprintln!("{} job {i} order {}: gpu {} cpu {want}", device.name, job.order(), got[i]);
                     }
                     wrong += 1;
                 }

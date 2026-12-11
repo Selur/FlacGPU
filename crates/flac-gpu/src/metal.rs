@@ -15,7 +15,7 @@ use objc2_metal::{
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
-use crate::{BackendKind, DeviceInfo, EvalJob, GpuError, PartitionLimits};
+use crate::{BackendKind, DeviceInfo, GpuError, JobList, PartitionLimits};
 
 const ENTRY: &str = include_str!("../kernels/metal/evaluate.metal");
 /// Upper bound for the per-dispatch scratch buffer (folded residuals of the threadgroups in flight).
@@ -97,6 +97,7 @@ pub struct MetalEvaluator {
     work_group: usize,
     samples: Grow,
     jobs: Grow,
+    coefs: Grow,
     scratch: Grow,
     results: Grow,
 }
@@ -147,6 +148,7 @@ impl MetalEvaluator {
             work_group,
             samples: Grow::new(),
             jobs: Grow::new(),
+            coefs: Grow::new(),
             scratch: Grow::new(),
             results: Grow::new(),
         })
@@ -161,10 +163,11 @@ impl crate::Evaluator for MetalEvaluator {
     fn evaluate(
         &mut self,
         samples: &[i32],
-        jobs: &[EvalJob],
+        list: &JobList,
         limits: PartitionLimits,
         results: &mut Vec<u64>,
     ) -> Result<(), GpuError> {
+        let (jobs, coefs) = (list.jobs(), list.coef_stream());
         results.clear();
         results.resize(jobs.len(), 0);
         if jobs.is_empty() {
@@ -178,9 +181,11 @@ impl crate::Evaluator for MetalEvaluator {
 
         upload(self.samples.ensure(&self.device, std::mem::size_of_val(samples))?, samples);
         upload(self.jobs.ensure(&self.device, std::mem::size_of_val(jobs))?, jobs);
+        upload(self.coefs.ensure(&self.device, std::mem::size_of_val(coefs))?, coefs);
         self.scratch.ensure(&self.device, per_dispatch * stride * 4)?;
         self.results.ensure(&self.device, jobs.len() * 8)?;
         let buffers = [&self.samples, &self.jobs, &self.scratch, &self.results].map(|g| g.buffer.as_ref().unwrap());
+        let coefs_buffer = self.coefs.buffer.as_ref().unwrap();
 
         let command = self.queue.commandBuffer().ok_or_else(|| GpuError("creating a command buffer failed".into()))?;
         let mut first = 0usize;
@@ -203,6 +208,7 @@ impl crate::Evaluator for MetalEvaluator {
                 }
                 let ptr = NonNull::from(&params).cast::<c_void>();
                 encoder.setBytes_length_atIndex(ptr, std::mem::size_of::<Params>(), 4);
+                encoder.setBuffer_offset_atIndex(Some(coefs_buffer), 0, 5);
             }
             let groups = MTLSize { width: count, height: 1, depth: 1 };
             let threads = MTLSize { width: self.work_group, height: 1, depth: 1 };

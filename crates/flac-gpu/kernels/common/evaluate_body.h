@@ -12,12 +12,11 @@
 #define ESCAPED 0x80u
 
 typedef struct {
-    uint offset; // first sample of the candidate's signal in `samples`
-    uint n;      // block size
-    uint order;  // predictor order
-    uint shift;  // quantization shift
-    uint narrow; // 1: (sum|c| + 1) * max|x| < 2^31, so 32-bit arithmetic is exact
-    int coefs[32];
+    uint offset;     // first sample of the candidate's signal in `samples`
+    uint coef_start; // first coefficient of the candidate in `coef_stream`
+    uint n;          // block size
+    uint packed;     // order (bits 0-7), quantization shift (8-15), narrow (16): (sum|c| + 1) * max|x| < 2^31,
+                     // so 32-bit arithmetic is exact
 } Job;
 
 // floor(log2(floor(sum / n))) for sum >= n, else 0; without a 64-bit division.
@@ -204,7 +203,8 @@ FN ulong finish_order(uint po, uint top, uint n, uint order, LOCAL const ulong *
 
 #define EVALUATE_LOCAL_ARGS coefs, &ok, sums, mags, estimates, hints, fine3, red_bits, red_k
 
-FN void evaluate_body(GLOBAL_RO int *samples, GLOBAL_RO Job *jobs, GLOBAL uint *scratch, GLOBAL ulong *results,
+FN void evaluate_body(GLOBAL_RO int *samples, GLOBAL_RO Job *jobs, GLOBAL_RO short *coef_stream,
+                      GLOBAL uint *scratch, GLOBAL ulong *results,
                       uint first_job, uint scratch_stride, uint min_po, uint max_po, uint exact_all,
                       uint lid, uint g,
                       LOCAL int *coefs, LOCAL int *ok, LOCAL ulong *sums, LOCAL uint *mags,
@@ -212,18 +212,19 @@ FN void evaluate_body(GLOBAL_RO int *samples, GLOBAL_RO Job *jobs, GLOBAL uint *
                       LOCAL ulong *red_bits, LOCAL uint *red_k) {
     GLOBAL_RO Job *job = &jobs[first_job + g];
     const uint n = job->n;
-    const uint order = job->order;
-    const uint shift = job->shift;
+    const uint order = job->packed & 0xFFu;
+    const uint shift = (job->packed >> 8) & 0xFFu;
+    const uint narrow = (job->packed >> 16) & 1u;
     GLOBAL_RO int *x = samples + job->offset;
     GLOBAL uint *f = scratch + (ulong)g * scratch_stride;
 
-    if (lid < 32) coefs[lid] = job->coefs[lid];
+    if (lid < 32) coefs[lid] = lid < order ? (int)coef_stream[job->coef_start + lid] : 0;
     if (lid == 0) *ok = 1;
     BARRIER_LOCAL();
 
     // Residual, overflow check and zigzag fold.
     const uint m = n - order;
-    if (job->narrow) {
+    if (narrow) {
         // Every partial sum and the residual provably fit 32 bits.
         for (uint t = lid; t < m; t += WG) {
             int sum = 0;
