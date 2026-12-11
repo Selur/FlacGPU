@@ -4,6 +4,7 @@
 //! Buffers use shared storage: on Apple Silicon the CPU and GPU see the same memory, so uploads are plain
 //! copies into the buffer and results are read in place.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -15,7 +16,7 @@ use objc2_metal::{
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
-use crate::{BackendKind, DeviceInfo, GpuError, JobList, PartitionLimits};
+use crate::{BackendKind, DeviceInfo, GpuError, JobList, MAX_IN_FLIGHT, PartitionLimits};
 
 const ENTRY: &str = include_str!("../kernels/metal/evaluate.metal");
 /// Upper bound for the per-dispatch scratch buffer (folded residuals of the threadgroups in flight).
@@ -95,11 +96,35 @@ pub struct MetalEvaluator {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     work_group: usize,
+    slots: Vec<Slot>,
+    /// Slots with an outstanding evaluation, oldest first.
+    pending: VecDeque<usize>,
+}
+
+/// Buffers and command buffer of one evaluation in flight; while the GPU runs one slot, the other is filled.
+struct Slot {
     samples: Grow,
     jobs: Grow,
     coefs: Grow,
     scratch: Grow,
     results: Grow,
+    /// The committed command buffer (None for an empty evaluation) and the job count.
+    command: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    jobs_count: usize,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            samples: Grow::new(),
+            jobs: Grow::new(),
+            coefs: Grow::new(),
+            scratch: Grow::new(),
+            results: Grow::new(),
+            command: None,
+            jobs_count: 0,
+        }
+    }
 }
 
 // SAFETY: Metal devices, queues, pipelines and buffers are thread-safe objects; the evaluator is used by one
@@ -146,11 +171,8 @@ impl MetalEvaluator {
             queue,
             pipeline,
             work_group,
-            samples: Grow::new(),
-            jobs: Grow::new(),
-            coefs: Grow::new(),
-            scratch: Grow::new(),
-            results: Grow::new(),
+            slots: (0..MAX_IN_FLIGHT).map(|_| Slot::new()).collect(),
+            pending: VecDeque::new(),
         })
     }
 }
@@ -160,32 +182,40 @@ impl crate::Evaluator for MetalEvaluator {
         &self.info
     }
 
-    fn evaluate(
-        &mut self,
-        samples: &[i32],
-        list: &JobList,
-        limits: PartitionLimits,
-        results: &mut Vec<u64>,
-    ) -> Result<(), GpuError> {
-        let (jobs, coefs) = (list.jobs(), list.coef_stream());
-        results.clear();
-        results.resize(jobs.len(), 0);
-        if jobs.is_empty() {
-            return Ok(());
+    /// One: uploads are CPU copies into shared memory, so a second evaluation in flight gains nothing, and
+    /// without kernel times the scheduler measures the device by the evaluation's wall time.
+    fn in_flight(&self) -> usize {
+        1
+    }
+
+    fn submit(&mut self, samples: &[i32], list: &JobList, limits: PartitionLimits) -> Result<(), GpuError> {
+        if self.pending.len() >= MAX_IN_FLIGHT {
+            return Err(GpuError("too many evaluations in flight".into()));
         }
         if limits.max_order > 8 {
             return Err(GpuError("partition orders above 8 are not supported on the GPU".into()));
         }
+        let index = (0..MAX_IN_FLIGHT).find(|i| !self.pending.contains(i)).expect("a free slot");
+        let (jobs, coefs) = (list.jobs(), list.coef_stream());
+        let slot = &mut self.slots[index];
+        slot.command = None;
+        slot.jobs_count = jobs.len();
+        if jobs.is_empty() {
+            self.pending.push_back(index);
+            return Ok(());
+        }
         let stride = jobs.iter().map(|j| j.n as usize).max().unwrap();
         let per_dispatch = (SCRATCH_BUDGET.max(stride * 4) / (stride * 4)).clamp(1, jobs.len());
 
-        upload(self.samples.ensure(&self.device, std::mem::size_of_val(samples))?, samples);
-        upload(self.jobs.ensure(&self.device, std::mem::size_of_val(jobs))?, jobs);
-        upload(self.coefs.ensure(&self.device, std::mem::size_of_val(coefs))?, coefs);
-        self.scratch.ensure(&self.device, per_dispatch * stride * 4)?;
-        self.results.ensure(&self.device, jobs.len() * 8)?;
-        let buffers = [&self.samples, &self.jobs, &self.scratch, &self.results].map(|g| g.buffer.as_ref().unwrap());
-        let coefs_buffer = self.coefs.buffer.as_ref().unwrap();
+        // The slot is idle (its last command buffer was collected), so its buffers may be overwritten while the
+        // GPU works on the other slot.
+        upload(slot.samples.ensure(&self.device, std::mem::size_of_val(samples))?, samples);
+        upload(slot.jobs.ensure(&self.device, std::mem::size_of_val(jobs))?, jobs);
+        upload(slot.coefs.ensure(&self.device, std::mem::size_of_val(coefs))?, coefs);
+        slot.scratch.ensure(&self.device, per_dispatch * stride * 4)?;
+        slot.results.ensure(&self.device, jobs.len() * 8)?;
+        let buffers = [&slot.samples, &slot.jobs, &slot.scratch, &slot.results].map(|g| g.buffer.as_ref().unwrap());
+        let coefs_buffer = slot.coefs.buffer.as_ref().unwrap();
 
         let command = self.queue.commandBuffer().ok_or_else(|| GpuError("creating a command buffer failed".into()))?;
         let mut first = 0usize;
@@ -217,16 +247,52 @@ impl crate::Evaluator for MetalEvaluator {
             first += count;
         }
         command.commit();
+        slot.command = Some(command);
+        self.pending.push_back(index);
+        Ok(())
+    }
+
+    fn ready(&mut self) -> bool {
+        let Some(&index) = self.pending.front() else {
+            return true;
+        };
+        match &self.slots[index].command {
+            None => true,
+            Some(command) => {
+                matches!(command.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+            }
+        }
+    }
+
+    fn collect(&mut self, results: &mut Vec<u64>) -> Result<Option<std::time::Duration>, GpuError> {
+        let index = self.pending.pop_front().ok_or_else(|| GpuError("no evaluation in flight".into()))?;
+        let slot = &mut self.slots[index];
+        results.clear();
+        results.resize(slot.jobs_count, 0);
+        let Some(command) = slot.command.take() else {
+            return Ok(None);
+        };
         command.waitUntilCompleted();
         if command.status() != MTLCommandBufferStatus::Completed {
             let reason = command.error().map(|e| e.to_string()).unwrap_or_else(|| "unknown error".into());
             return Err(GpuError(format!("Metal command buffer failed: {reason}")));
         }
-        let out = buffers[3];
-        // SAFETY: the command buffer completed; the shared buffer holds `jobs.len()` results.
+        let out = slot.results.buffer.as_ref().unwrap();
+        // SAFETY: the command buffer completed; the shared buffer holds `jobs_count` results.
         unsafe {
-            std::ptr::copy_nonoverlapping(out.contents().as_ptr() as *const u64, results.as_mut_ptr(), jobs.len());
+            std::ptr::copy_nonoverlapping(out.contents().as_ptr() as *const u64, results.as_mut_ptr(), slot.jobs_count);
         }
-        Ok(())
+        Ok(None)
+    }
+}
+
+impl Drop for MetalEvaluator {
+    /// Waits for command buffers still running on the slots' buffers.
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(command) = slot.command.take() {
+                command.waitUntilCompleted();
+            }
+        }
     }
 }

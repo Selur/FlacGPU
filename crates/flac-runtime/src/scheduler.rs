@@ -485,6 +485,9 @@ impl Pipeline {
         let mut timing = PhaseTiming::default();
         let mut source = Some(source);
         let total_frames = total.map(|t| t.div_ceil(self.cfg.block_size as u64));
+        // Set by the main thread when its side of a GPU batch takes at least as long as the device's.
+        let main_bound = std::sync::atomic::AtomicBool::new(false);
+        let main_bound = &main_bound;
         std::thread::scope(|scope| {
             let (to_gpu, gpu_input) = mpsc::sync_channel::<GpuWork>(1);
             let (gpu_output, from_gpu) = mpsc::channel::<GpuWork>();
@@ -502,13 +505,82 @@ impl Pipeline {
                     let Some(mut gpu) = gpu else {
                         return;
                     };
-                    for mut work in gpu_input {
-                        let start = Instant::now();
-                        if let Err(e) = gpu.evaluate(&work.samples, &work.jobs, limits, &mut work.results) {
-                            work.error = Some(e.0);
+                    // Up to `device_slots` batches on the device, so the next upload overlaps the current
+                    // kernels. With one batch outstanding the thread polls for new work or the batch's end: the
+                    // main thread may wait for that result before it sends more.
+                    let mut pending = std::collections::VecDeque::<InFlight>::new();
+                    let device_slots = gpu.in_flight().clamp(1, flac_gpu::MAX_IN_FLIGHT);
+                    let mut closed = false;
+                    let mut last_done = Instant::now();
+                    // Collects the oldest batch and sends it to the main thread; false once that is gone.
+                    let mut finish_oldest =
+                        |pending: &mut std::collections::VecDeque<InFlight>, gpu: &mut Box<dyn flac_gpu::Evaluator>| {
+                            let Some(InFlight { mut work, start, upload, submitted }) = pending.pop_front() else {
+                                return true;
+                            };
+                            let mut kernels = None;
+                            if submitted {
+                                match gpu.collect(&mut work.results) {
+                                    Ok(time) => kernels = time,
+                                    Err(e) => work.error = Some(e.0),
+                                }
+                            }
+                            let now = Instant::now();
+                            // Device time of the batch: with measured kernel time the longer of upload and kernels
+                            // (each overlaps the neighbouring batch); otherwise from its submission or the previous
+                            // batch's end, whichever is later, to its collection.
+                            work.gpu_time = match kernels {
+                                Some(kernels) => kernels.max(upload),
+                                None => now - start.max(last_done),
+                            };
+                            last_done = now;
+                            gpu_output.send(work).is_ok()
+                        };
+                    loop {
+                        if !closed && pending.len() < device_slots {
+                            let next = if pending.is_empty() {
+                                gpu_input.recv().ok()
+                            } else {
+                                match gpu_input.recv_timeout(GPU_POLL) {
+                                    Ok(work) => Some(work),
+                                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                        closed = true;
+                                        None
+                                    }
+                                }
+                            };
+                            match next {
+                                Some(mut work) => {
+                                    // The main thread waits for the older batch right after sending this one. When
+                                    // the CPU side is the bottleneck, the device is likely done with it: deliver it
+                                    // before this upload instead of after.
+                                    if !pending.is_empty()
+                                        && main_bound.load(std::sync::atomic::Ordering::Relaxed)
+                                        && !finish_oldest(&mut pending, &mut gpu)
+                                    {
+                                        break;
+                                    }
+                                    let start = Instant::now();
+                                    let submitted = match gpu.submit(&work.samples, &work.jobs, limits) {
+                                        Ok(()) => true,
+                                        Err(e) => {
+                                            work.error = Some(e.0);
+                                            false
+                                        }
+                                    };
+                                    let upload = start.elapsed();
+                                    pending.push_back(InFlight { work, start, upload, submitted });
+                                    continue;
+                                }
+                                None if pending.is_empty() => break,
+                                None if !closed && pending.len() < device_slots && !gpu.ready() => {
+                                    continue;
+                                }
+                                None => {}
+                            }
                         }
-                        work.gpu_time = start.elapsed();
-                        if gpu_output.send(work).is_err() {
+                        if pending.is_empty() || !finish_oldest(&mut pending, &mut gpu) {
                             break;
                         }
                     }
@@ -580,6 +652,7 @@ impl Pipeline {
                         let t = tails.pop_front().expect("a tail per GPU batch");
                         self.write_tail(&t, writer)?;
                         spare_tails.push(t);
+                        main_bound.store(policy.host_bound(), std::sync::atomic::Ordering::Relaxed);
                         progress(writer.samples_written(), total);
                         spare.push(done);
                     }
@@ -733,6 +806,16 @@ impl Pipeline {
     }
 }
 
+/// A batch on the GPU thread: submitted at `start`, its upload took `upload`; `submitted` is false when
+/// submission failed (the error is in the work).
+#[cfg(feature = "gpu")]
+struct InFlight {
+    work: GpuWork,
+    start: Instant,
+    upload: Duration,
+    submitted: bool,
+}
+
 /// Frames `from..from + count` of a GPU batch (of `samples` samples per channel), encoded on the CPU while the
 /// GPU evaluates the others; written right after the batch's GPU frames.
 #[cfg(feature = "gpu")]
@@ -877,6 +960,9 @@ const MIN_PROBE_INTERVAL: f64 = 16.0;
 /// Most batches between re-measurements, so a path that became faster is noticed.
 #[cfg(feature = "gpu")]
 const MAX_PROBE_INTERVAL: f64 = 1024.0;
+/// How long the GPU thread waits for new work before it checks whether its oldest batch has finished.
+#[cfg(feature = "gpu")]
+const GPU_POLL: Duration = Duration::from_micros(50);
 /// Largest share of a GPU batch that adaptive mode encodes on the CPU alongside the GPU.
 #[cfg(feature = "gpu")]
 const MAX_CPU_SHARE: f64 = 0.5;
@@ -1015,6 +1101,12 @@ impl Policy {
         self.gpu_rate = decay(self.gpu_rate, host.max(device));
         self.gpu_host = decay(self.gpu_host, host);
         self.gpu_device = decay(self.gpu_device, device);
+    }
+
+    /// True when the CPU side of a GPU frame takes at least as long as the device (measured rates).
+    fn host_bound(&self) -> bool {
+        let rate = |(t, f): (f64, f64)| if f > 0.0 { Some(t / f) } else { None };
+        matches!((rate(self.gpu_host), rate(self.gpu_device)), (Some(h), Some(e)) if h >= e)
     }
 
     /// Frames of a GPU batch of `frames` frames to encode on the CPU while the GPU evaluates the rest (adaptive

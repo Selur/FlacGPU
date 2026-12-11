@@ -170,18 +170,42 @@ pub struct PartitionLimits {
     pub exact_all: bool,
 }
 
+/// Most evaluations an `Evaluator` keeps in flight: while the device works on one, the next one is uploaded.
+pub const MAX_IN_FLIGHT: usize = 2;
+
 /// A device that computes the exact residual-section size of predictor candidates.
 pub trait Evaluator: Send {
     fn device(&self) -> &DeviceInfo;
 
-    /// Exact residual-section size of every job (`NOT_ENCODABLE` if a residual leaves i32).
+    /// Evaluations worth keeping in flight (at most `MAX_IN_FLIGHT`): 1 where an upload cannot overlap the
+    /// device's work or the backend does not report kernel times.
+    fn in_flight(&self) -> usize {
+        MAX_IN_FLIGHT
+    }
+
+    /// Starts evaluating every job (at most `in_flight()` evaluations may be outstanding). The inputs are copied
+    /// to the device before this returns; the results come from `collect`, in submission order.
+    fn submit(&mut self, samples: &[i32], jobs: &JobList, limits: PartitionLimits) -> Result<(), GpuError>;
+
+    /// True when the oldest outstanding evaluation has finished (`collect` will not wait).
+    fn ready(&mut self) -> bool;
+
+    /// Waits for the oldest outstanding evaluation and stores the exact residual-section size of each of its jobs
+    /// (`NOT_ENCODABLE` if a residual leaves i32) in `results`. Returns the device time of its kernels when the
+    /// backend measures it.
+    fn collect(&mut self, results: &mut Vec<u64>) -> Result<Option<std::time::Duration>, GpuError>;
+
+    /// `submit` followed by `collect`.
     fn evaluate(
         &mut self,
         samples: &[i32],
         jobs: &JobList,
         limits: PartitionLimits,
         results: &mut Vec<u64>,
-    ) -> Result<(), GpuError>;
+    ) -> Result<(), GpuError> {
+        self.submit(samples, jobs, limits)?;
+        self.collect(results).map(|_| ())
+    }
 }
 
 /// Opens a device of a compiled backend (`index` from `list_devices` of that backend, or its default).
