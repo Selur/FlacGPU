@@ -92,7 +92,7 @@ fn autocorrelation_is_bit_identical() {
     let sets = kernel_sets();
     for len in [0usize, 1, 5, 12, 13, 40, 4096] {
         let x: Vec<f64> = (0..len).map(|i| rng.signed(16) as f64 * (0.5 - 0.5 * (i as f64 * 0.01).cos())).collect();
-        for lags in [1usize, 2, 9, 13, 33, 40] {
+        for lags in [1usize, 2, 8, 9, 13, 20, 33, 40] {
             let mut want = vec![0.0; lags];
             ScalarKernels.autocorrelation(&x, &mut want);
             for k in &sets {
