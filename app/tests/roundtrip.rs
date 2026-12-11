@@ -386,11 +386,37 @@ fn flac_input_md5_mismatch() {
 
 /// `-l` (the LPC order in flac and FLACCL) is rejected with a pointer to `--level` and `--max-lpc-order`.
 #[test]
-fn lpc_order_short_option_is_rejected() {
-    for args in [&["-l", "12"][..], &["-l12"], &["-8", "-l", "4,12"]] {
+fn lpc_order_short_option_sets_the_maximum_order() {
+    // -l N is the maximum LPC order, as in flac: same bytes as --max-lpc-order N.
+    let dir = work_dir();
+    let wav = dir.join("lpc-order.wav");
+    let samples: Vec<i32> = (0..20_000).map(|i| ((i as f64 * 0.05).sin() * 9000.0) as i32 + (i % 13) - 6).collect();
+    write_wav(&wav, 44100, 1, 16, 16, &samples);
+    let encode = |name: &str, args: &[&str]| {
+        let out = dir.join(name);
+        let status = Command::new(env!("CARGO_BIN_EXE_flacgpu"))
+            .arg(&wav)
+            .arg("-o")
+            .arg(&out)
+            .args(["-f", "-q", "-8"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+        std::fs::read(out).unwrap()
+    };
+    for order in ["0", "4", "12"] {
+        let short = encode("lpc-short.flac", &["-l", order]);
+        let joined = encode("lpc-joined.flac", &[&format!("-l{order}")]);
+        let long = encode("lpc-long.flac", &["--max-lpc-order", order]);
+        assert!(short == long && joined == long, "-l {order}");
+    }
+    assert_ne!(encode("lpc-4.flac", &["-l", "4"]), encode("lpc-12.flac", &["-l", "12"]));
+    // FLACCL's min,max range is rejected with a hint.
+    for args in [&["-l", "4,12"][..], &["-l4,12"], &["--max-lpc-order=4,12"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_flacgpu")).args(args).arg("in.wav").output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         let msg = String::from_utf8_lossy(&out.stderr);
-        assert!(msg.contains("--max-lpc-order") && msg.contains("--level"), "{args:?}: {msg}");
+        assert!(msg.contains("only the maximum order"), "{args:?}: {msg}");
     }
 }

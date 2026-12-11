@@ -60,15 +60,11 @@ pub const MAX_LEVEL: u8 = 11;
 /// Default compression level.
 pub const DEFAULT_LEVEL: u8 = 8;
 /// Level of the encoder that chooses the variable-blocking split at `level` (`None`: every split is coded in full).
-/// Levels 4..=8 use level 0, which keeps about as much of the gain as level 3 at much lower cost (2026-12-11:
-/// 95-96 % of the full-tree gain either way; 100 min `auto`: level 5 3.60 -> 2.61 s, level 8 4.73 -> 4.22 s); the
-/// slow levels 9..=11 keep level 3.
+/// From level 4 on level 0, which keeps about as much of the gain as level 3 at much lower cost (2026-12-11: 95-96 %
+/// of the full-tree gain either way; 100 min `auto`: level 5 3.60 -> 2.61 s, level 8 4.79 -> 4.14 s; at levels
+/// 9..=11 the full search dominates and both cost the same).
 pub fn split_scout_level(level: u8) -> Option<u8> {
-    match level {
-        0..=3 => None,
-        4..=8 => Some(0),
-        _ => Some(3),
-    }
+    (level > 3).then_some(0)
 }
 /// Smallest block a variable-blocking split may produce.
 pub const MIN_SPLIT_BLOCK: usize = 64;

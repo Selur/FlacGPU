@@ -22,7 +22,7 @@ partition orders up to 6). With it, `-8 --fast` is in the speed class of multith
 slightly smaller files; plain `-8` keeps its wider search and its output.
 
 `--variable-blocksize` lets each block be coded as one frame, two halves or four quarters, whichever is smallest
-(above level 3 a quick level-3 pass picks the split, and only the chosen frames get the full search). It helps most on
+(above level 3 a quick level-0 pass picks the split, and only the chosen frames get the full search). It helps most on
 multichannel film sound and adds noticeable encoding work, most of all at lower levels. On steady material it can
 even come out slightly larger, because variable-blocking frame headers carry the sample number instead of the
 shorter frame number.
@@ -33,6 +33,8 @@ shorter frame number.
 flacgpu input.wav                     # writes input.flac, level 8
 flacgpu input.wav -o out.flac -5      # compression levels -0 .. -11 (9..11 need --lax at <= 48 kHz)
 flacgpu input.wav -o out.flac -8 --fast  # narrower search: close to flac -8 in speed, still smaller files
+flacgpu *.wav -8                      # several inputs, one after another (each to its own .flac)
+flacgpu input.wav -o out.flac -8 -l 12   # maximum LPC order, as flac -l
 flacgpu - -o out.flac < input.wav     # stdin
 flacgpu input.wav -o - > out.flac     # stdout (no seek table, MD5 left empty)
 flacgpu in.flac -o out.flac --copy-tags  # re-encode FLAC, keeping tags, pictures and cue sheet
@@ -40,11 +42,11 @@ flacgpu --raw --raw-rate 44100 --raw-channels 2 --raw-bits 16 input.pcm -o out.f
 flacgpu input.wav --backend opencl    # always evaluate on the GPU (auto picks CPU or GPU per batch by measurement)
 flacgpu --list-devices                # CPU features, kernels, GPU devices
 flacgpu --show-config -8              # effective encoder settings
-flacgpu -t in.flac                    # test a FLAC file: decode every frame, check CRCs, length and MD5
+flacgpu -t *.flac                     # test FLAC files: decode every frame, check CRCs, length and MD5
 flacgpu input.wav --benchmark -8      # encode without writing anything and print the speed
 ```
 
-Options: `--fast` (narrower, much faster search), `--variable-blocksize` (split blocks where that is smaller), `-t/--test` (check a FLAC file instead of encoding), `--benchmark` (encode to nowhere, report the speed), `-V/--verify` (decode every frame and compare), `-b/--block-size`, `--max-lpc-order`, `-p/--padding`, `--lax`, `--no-md5`, `--no-seektable`, `--no-fsync` (skip flushing the file to disk before it replaces the target), `--copy-tags` (FLAC input), `-f/--force`, `-q/--quiet`, `--version`, `--threads`, `--backend auto|cpu|opencl|metal|cuda`, `--gpu-device`, `--cpu-optimization auto|scalar|portable|sse41|avx|avx2|avx512`.
+Options: `--fast` (narrower, much faster search), `--variable-blocksize` (split blocks where that is smaller), `-t/--test` (check a FLAC file instead of encoding), `--benchmark` (encode to nowhere, report the speed), `-V/--verify` (decode every frame and compare), `-b/--block-size`, `-l/--max-lpc-order`, `-p/--padding`, `--lax`, `--no-md5`, `--no-seektable`, `--no-fsync` (skip flushing the file to disk before it replaces the target), `--copy-tags` (FLAC input), `-f/--force`, `-q/--quiet`, `--version`, `--threads`, `--backend auto|cpu|opencl|metal|cuda`, `--gpu-device`, `--cpu-optimization auto|scalar|portable|sse41|avx|avx2|avx512`.
 
 Input: WAV/RF64 (PCM or WAVE_FORMAT_EXTENSIBLE) or FLAC (an ID3v2 tag in front is skipped), 4–24 bits, 1–8 channels.
 FLAC input needs `-o`. Its stored MD5 is checked against the decoded audio unless `--no-md5` is given. Without

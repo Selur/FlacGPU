@@ -82,3 +82,29 @@ fn benchmark_writes_nothing_and_reports_speed() {
     assert!(report.contains("x realtime") && report.contains("level 5"), "{report}");
     assert!(!flac.exists(), "--benchmark must not write {}", flac.display());
 }
+
+#[test]
+fn several_inputs_go_on_after_a_failure() {
+    let dir = work_dir();
+    let samples: Vec<i32> = (0..30_000).map(|i| (i * 7 % 500) - 250).collect();
+    let (a, b, bad) = (dir.join("multi-a.wav"), dir.join("multi-b.wav"), dir.join("multi-bad.wav"));
+    common::write_wav(&a, 44100, 2, 16, 16, &samples);
+    common::write_wav(&b, 48000, 1, 16, 16, &samples);
+    std::fs::write(&bad, b"not audio").unwrap();
+    for f in [a.with_extension("flac"), b.with_extension("flac")] {
+        let _ = std::fs::remove_file(f);
+    }
+    // Encoding: the broken file in the middle is reported, the others are written, the exit code is 1.
+    let out = flacgpu(&[a.as_os_str(), bad.as_os_str(), b.as_os_str(), "-f".as_ref(), "-5".as_ref()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("3 files, 2 ok, 1 failed") && err.contains("multi-bad.wav"), "{err}");
+    assert!(a.with_extension("flac").exists() && b.with_extension("flac").exists());
+    // Testing both results passes.
+    let out = flacgpu(&["-t".as_ref(), a.with_extension("flac").as_os_str(), b.with_extension("flac").as_os_str()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // -o names one output, so it takes one input (except nul).
+    let out = flacgpu(&[a.as_os_str(), b.as_os_str(), "-o".as_ref(), dir.join("multi-x.flac").as_os_str()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("-o takes a single input"));
+}

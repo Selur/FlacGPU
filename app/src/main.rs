@@ -4,7 +4,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use clap::{Parser, ValueEnum};
 use flac_core::encoding::config::{DEFAULT_LEVEL, MAX_LEVEL};
 use flac_io::{PcmFormat, RawSpec};
@@ -44,12 +44,12 @@ struct Cli {
     #[arg(long, action = clap::ArgAction::Version)]
     version: Option<bool>,
 
-    /// Input WAV/RF64/FLAC file, or "-" for stdin.
+    /// Input WAV/RF64/FLAC files, or "-" for stdin; several are processed one after another.
     #[arg(required_unless_present_any = ["list_devices", "show_config"])]
-    input: Option<PathBuf>,
+    inputs: Vec<PathBuf>,
 
     /// Output FLAC file, "-" for stdout, or nul (/dev/null) to discard (default: input with .flac extension;
-    /// required for .flac input).
+    /// required for .flac input). With several inputs only nul is allowed.
     #[arg(short, long)]
     output: Option<PathBuf>,
 
@@ -61,8 +61,8 @@ struct Cli {
     #[arg(short = 'b', long)]
     block_size: Option<usize>,
 
-    /// Override the maximum LPC order of the level.
-    #[arg(long)]
+    /// Override the maximum LPC order of the level (0: fixed predictors only), as flac -l.
+    #[arg(short = 'l', long)]
     max_lpc_order: Option<usize>,
 
     /// Faster, narrower search: at most 2 LPC orders per window, no precision search, partition orders up to 6.
@@ -162,11 +162,18 @@ fn is_null_device(path: &std::path::Path) -> bool {
     }
 }
 
-/// The first `-l` option (`-l`, `-l12`, `-l4,12`) before a `--`: flacgpu has none, because flac and FLACCL use it
-/// for the LPC order while flacgpu once used it for the level, so it is rejected instead of guessed.
-fn lpc_order_short_option(args: impl Iterator<Item = String>) -> Option<String> {
-    args.take_while(|a| a != "--")
-        .find(|a| a.strip_prefix("-l").is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == ',')))
+/// A FLACCL-style `-l min,max` (`-l4,12` or `-l 4,12`) before a `--`: flacgpu, like flac, takes only the maximum
+/// LPC order, so the range is rejected with a hint instead of failing as an unparsable number.
+fn lpc_order_range(args: impl Iterator<Item = String>) -> Option<String> {
+    let args: Vec<String> = args.take_while(|a| a != "--").collect();
+    args.iter().enumerate().find_map(|(i, a)| {
+        let value = match a.strip_prefix("-l") {
+            Some("") => args.get(i + 1)?.as_str(),
+            Some(rest) => rest,
+            None => a.strip_prefix("--max-lpc-order").map(|r| r.trim_start_matches('='))?,
+        };
+        value.contains(',').then(|| value.to_string())
+    })
 }
 
 /// Rewrites "-N" level shorthands into "--level N".
@@ -248,7 +255,18 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     }
     opts.resolve_backend()?;
     opts.kernels()?;
-    let input = cli.input.clone().expect("clap enforces input");
+    let inputs = &cli.inputs;
+    if inputs.len() > 1 {
+        if inputs.iter().any(|i| i.as_os_str() == "-") {
+            bail!("stdin (\"-\") cannot be combined with other inputs");
+        }
+        if cli.output.as_ref().is_some_and(|o| !is_null_device(o)) {
+            bail!("-o takes a single input (with several inputs only -o nul is allowed)");
+        }
+        if cli.raw {
+            bail!("--raw takes a single input");
+        }
+    }
     let raw = cli.raw.then(|| {
         let bits = cli.raw_bits.unwrap();
         RawSpec {
@@ -261,20 +279,43 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             container_bytes: bits.div_ceil(8) as usize,
         }
     });
-    if cli.test {
-        return test_file(&input, raw, cli.quiet);
+    let mut failed = 0usize;
+    for input in inputs {
+        let result = if cli.test { test_file(input, raw, cli.quiet) } else { encode_file(&cli, &opts, input, raw) };
+        if let Err(e) = result {
+            let e = e.context(input.display().to_string());
+            // A single input reports its error as the program's; several go on with the next file.
+            if inputs.len() == 1 {
+                return Err(e);
+            }
+            eprintln!("flacgpu: {e:#}");
+            failed += 1;
+        }
     }
+    if inputs.len() > 1 {
+        if !cli.quiet || failed > 0 {
+            eprintln!("{} files, {} ok, {failed} failed", inputs.len(), inputs.len() - failed);
+        }
+        if failed > 0 {
+            bail!("{failed} of {} files failed", inputs.len());
+        }
+    }
+    Ok(())
+}
+
+/// Encodes one input.
+fn encode_file(cli: &Cli, opts: &EncodeOptions, input: &Path, raw: Option<RawSpec>) -> anyhow::Result<()> {
     let output_path = match &cli.output {
         Some(p) => p.clone(),
         None if cli.benchmark => PathBuf::from(NULL_DEVICE),
-        None => default_output(&input)?,
+        None => default_output(input)?,
     };
     let output = if output_path.as_os_str() == "-" {
         Output::Stdout
     } else if is_null_device(&output_path) {
         Output::Discard
     } else {
-        let same = match (std::fs::canonicalize(&input), std::fs::canonicalize(&output_path)) {
+        let same = match (std::fs::canonicalize(input), std::fs::canonicalize(&output_path)) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
         };
@@ -283,7 +324,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Output::File { path: output_path.clone(), overwrite: cli.force }
     };
-    let source = flac_io::open_input(&input, raw).with_context(|| format!("opening {}", input.display()))?;
+    let source = flac_io::open_input(input, raw)?;
     let fmt = source.format();
     let show_progress = !cli.quiet && std::io::stderr().is_terminal();
     if !cli.quiet {
@@ -306,7 +347,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         }
     };
-    let stats = flac_runtime::encode(source, output, &opts, &mut progress)?;
+    let stats = flac_runtime::encode(source, output, opts, &mut progress)?;
     if cli.benchmark {
         // Always printed: the speed is the result.
         let secs = stats.elapsed.as_secs_f64().max(1e-9);
@@ -347,7 +388,7 @@ const NULL_DEVICE: &str = if cfg!(windows) { "nul" } else { "/dev/null" };
 
 /// `--test`: decodes and checks a FLAC file.
 fn test_file(input: &Path, raw: Option<RawSpec>, quiet: bool) -> anyhow::Result<()> {
-    let source = flac_io::open_input(input, raw).with_context(|| format!("opening {}", input.display()))?;
+    let source = flac_io::open_input(input, raw)?;
     let rate = source.format().sample_rate;
     let show_progress = !quiet && std::io::stderr().is_terminal();
     let mut progress = |done: u64, total: Option<u64>| {
@@ -357,7 +398,7 @@ fn test_file(input: &Path, raw: Option<RawSpec>, quiet: bool) -> anyhow::Result<
             }
         }
     };
-    let stats = flac_runtime::check(source, &mut progress).with_context(|| format!("{}", input.display()))?;
+    let stats = flac_runtime::check(source, &mut progress)?;
     if !quiet {
         let secs = stats.elapsed.as_secs_f64().max(1e-9);
         let md5 = match stats.md5 {
@@ -376,10 +417,10 @@ fn test_file(input: &Path, raw: Option<RawSpec>, quiet: bool) -> anyhow::Result<
 }
 
 fn main() -> ExitCode {
-    if let Some(arg) = lpc_order_short_option(std::env::args().skip(1)) {
+    if let Some(range) = lpc_order_range(std::env::args().skip(1)) {
         eprintln!(
-            "flacgpu: '{arg}': -l is the maximum LPC order in flac and FLACCL; flacgpu takes the level as -0..-11 or \
-             --level N and the maximum LPC order as --max-lpc-order N"
+            "flacgpu: LPC order '{range}': -l/--max-lpc-order takes only the maximum order (as in flac, e.g. -l 12); \
+             the minimum comes from the level"
         );
         return ExitCode::from(2);
     }
