@@ -1,5 +1,7 @@
 //! Instruction-set variants of the portable kernels, one `DspKernels` type per target feature set.
 
+use std::ops::Range;
+
 use flac_core::DspKernels;
 
 use crate::portable;
@@ -24,13 +26,13 @@ macro_rules! kernel_set {
                 $name
             }
 
-            fn autocorrelation(&self, x: &[f64], autoc: &mut [f64]) {
+            fn autocorrelation(&self, x: &[f64], rows: &[Range<usize>], autoc: &mut [f64]) {
                 #[target_feature(enable = $features)]
-                fn inner(x: &[f64], autoc: &mut [f64]) {
-                    portable::autocorrelation(x, autoc)
+                fn inner(x: &[f64], rows: &[Range<usize>], autoc: &mut [f64]) {
+                    portable::autocorrelation(x, rows, autoc)
                 }
                 // SAFETY: construction requires the features (see `new`).
-                unsafe { inner(x, autoc) }
+                unsafe { inner(x, rows, autoc) }
             }
 
             fn fixed_residual(&self, s: &[i32], order: usize, residual: &mut [i32]) -> bool {
@@ -88,8 +90,8 @@ impl DspKernels for PortableKernels {
         if cfg!(target_arch = "aarch64") { "neon" } else { "portable" }
     }
 
-    fn autocorrelation(&self, x: &[f64], autoc: &mut [f64]) {
-        portable::autocorrelation(x, autoc)
+    fn autocorrelation(&self, x: &[f64], rows: &[Range<usize>], autoc: &mut [f64]) {
+        portable::autocorrelation(x, rows, autoc)
     }
 
     fn fixed_residual(&self, s: &[i32], order: usize, residual: &mut [i32]) -> bool {

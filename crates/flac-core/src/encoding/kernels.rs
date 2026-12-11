@@ -1,5 +1,7 @@
 //! Hot inner loops behind a trait so SIMD and GPU-assisted implementations can replace the scalar oracle.
 
+use std::ops::Range;
+
 use crate::format::subframe::fold;
 
 /// Numeric kernels of the encoder. Every implementation must produce results identical to `ScalarKernels`,
@@ -7,8 +9,10 @@ use crate::format::subframe::fold;
 pub trait DspKernels: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// `autoc[lag] = sum(x[i] * x[i - lag])` for `lag in 0..autoc.len()`.
-    fn autocorrelation(&self, x: &[f64], autoc: &mut [f64]);
+    /// `autoc[lag] = sum(x[i] * x[i - lag])` for `lag in 0..autoc.len()` over the rows `i` (with `i >= lag`) of
+    /// `rows`, ascending and disjoint ranges within `x`, summed in increasing `i`. Rows outside them must be zero
+    /// in `x` (an apodization window's zero stretches): their products are zero and are skipped.
+    fn autocorrelation(&self, x: &[f64], rows: &[Range<usize>], autoc: &mut [f64]);
 
     /// Residual of fixed predictor `order` (0..=4) for `samples[order..]`; false if a value leaves i32.
     fn fixed_residual(&self, samples: &[i32], order: usize, residual: &mut [i32]) -> bool;
@@ -47,9 +51,9 @@ impl DspKernels for ScalarKernels {
         "scalar"
     }
 
-    fn autocorrelation(&self, x: &[f64], autoc: &mut [f64]) {
+    fn autocorrelation(&self, x: &[f64], rows: &[Range<usize>], autoc: &mut [f64]) {
         for (lag, out) in autoc.iter_mut().enumerate() {
-            *out = if lag < x.len() { x[lag..].iter().zip(x).map(|(a, b)| a * b).sum() } else { 0.0 };
+            *out = rows.iter().flat_map(|r| r.start.max(lag)..r.end).map(|i| x[i] * x[i - lag]).sum();
         }
     }
 

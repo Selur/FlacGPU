@@ -2,7 +2,10 @@
 //!
 //! Candidates are generated in a fixed order. The CPU path evaluates each one as it is generated (with exact
 //! pruning); the batch path collects them (`analyze_channel`), lets another engine compute their exact
-//! residual sizes and then picks the winner (`finish_channel`). Both keep the first candidate of minimal size.
+//! residual sizes and then picks the winner (`select_channel`, `code_channel`). Both keep the first candidate of
+//! minimal size.
+
+use std::ops::Range;
 
 use super::config::{EncoderConfig, OrderSearch};
 use super::kernels::DspKernels;
@@ -91,13 +94,37 @@ pub struct ChannelScratch {
 pub struct WindowSet {
     pub block_size: usize,
     pub windows: Vec<Vec<f64>>,
+    /// Non-zero stretches of each window (the rows its autocorrelation needs).
+    pub rows: Vec<Vec<Range<usize>>>,
 }
 
 impl WindowSet {
     pub fn new(cfg: &EncoderConfig, block_size: usize) -> Self {
-        let windows = cfg.windows.iter().flat_map(|w| (0..w.count()).map(move |i| w.compute(block_size, i))).collect();
-        Self { block_size, windows }
+        let windows: Vec<Vec<f64>> =
+            cfg.windows.iter().flat_map(|w| (0..w.count()).map(move |i| w.compute(block_size, i))).collect();
+        let rows = windows.iter().map(|w| nonzero_runs(w)).collect();
+        Self { block_size, windows, rows }
     }
+}
+
+/// Maximal ranges of `w` without exact zeros.
+fn nonzero_runs(w: &[f64]) -> Vec<Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = None;
+    for (i, &v) in w.iter().enumerate() {
+        match (v != 0.0, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                runs.push(s..i);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        runs.push(s..w.len());
+    }
+    runs
 }
 
 fn partition_search(cfg: &EncoderConfig) -> PartitionSearch {
@@ -148,11 +175,11 @@ fn generate(
     if max_order == 0 {
         return;
     }
-    for window in &windows.windows {
+    for (window, rows) in windows.windows.iter().zip(&windows.rows) {
         scratch.windowed.clear();
         scratch.windowed.extend(samples.iter().zip(window).map(|(&s, &w)| s as f64 * w));
         scratch.autoc.resize(max_order + 1, 0.0);
-        kernels.autocorrelation(&scratch.windowed, &mut scratch.autoc);
+        kernels.autocorrelation(&scratch.windowed, rows, &mut scratch.autoc);
         if scratch.autoc[0].is_nan() || scratch.autoc[0] <= 0.0 {
             continue;
         }
@@ -201,7 +228,7 @@ fn residual_of(kernels: &dyn DspKernels, kind: &SubframeKind, samples: &[i32], r
 }
 
 /// Sets `out` to the constant or verbatim baseline for a prepared signal.
-fn init_result(out: &mut ChannelResult, prepared: Option<(u32, u32)>, bps: u32) {
+fn init_result(out: &mut ChannelResult, prepared: Option<(u32, u32)>, bps: u32, len: usize) {
     out.residual.clear();
     out.subframe.rice = RiceCoding::default();
     match prepared {
@@ -215,7 +242,7 @@ fn init_result(out: &mut ChannelResult, prepared: Option<(u32, u32)>, bps: u32) 
             out.subframe.kind = SubframeKind::Verbatim;
             out.subframe.wasted_bits = wasted;
             out.subframe.bps = bps;
-            out.subframe.bits = header_bits(wasted) + out.samples.len() as u64 * bps as u64;
+            out.subframe.bits = header_bits(wasted) + len as u64 * bps as u64;
         }
     }
 }
@@ -231,7 +258,7 @@ pub fn encode_channel(
     out: &mut ChannelResult,
 ) {
     let prepared = prepare(samples, bps, &mut out.samples);
-    init_result(out, prepared, bps);
+    init_result(out, prepared, bps, out.samples.len());
     let Some((bps, wasted)) = prepared else {
         return;
     };
@@ -291,24 +318,14 @@ pub fn analyze_channel(
 }
 
 /// Picks the first candidate of minimal size given each candidate's exact residual section size
-/// (`None`: residual leaves i32), then codes it on the CPU.
-///
-/// Panics if the CPU coding disagrees with the supplied size: an evaluator must be exact.
-pub fn finish_channel(
-    plan: &ChannelPlan,
-    rice_bits: &[Option<u64>],
-    cfg: &EncoderConfig,
-    kernels: &dyn DspKernels,
-    scratch: &mut ChannelScratch,
-    out: &mut ChannelResult,
-) {
+/// (`None`: residual leaves i32) and sets `out`'s subframe kind (constant or verbatim baseline) and size; returns the
+/// chosen candidate, which `code_channel` then codes. The size is final, so the stereo choice can be made first.
+pub fn select_channel(plan: &ChannelPlan, rice_bits: &[Option<u64>], out: &mut ChannelResult) -> Option<usize> {
     debug_assert_eq!(rice_bits.len(), plan.candidates.len());
-    out.samples.clear();
-    out.samples.extend_from_slice(&plan.samples);
     let prepared = (!plan.constant).then_some((plan.bps, plan.wasted));
-    init_result(out, prepared, plan.bps);
+    init_result(out, prepared, plan.bps, plan.samples.len());
     if plan.constant {
-        return;
+        return None;
     }
     let mut best = None;
     for (i, (c, bits)) in plan.candidates.iter().zip(rice_bits).enumerate() {
@@ -320,6 +337,22 @@ pub fn finish_channel(
             }
         }
     }
+    best
+}
+
+/// Codes the candidate `select_channel` chose (or its baseline) into `out` on the CPU.
+///
+/// Panics if the CPU coding disagrees with the selected size: an evaluator must be exact.
+pub fn code_channel(
+    plan: &ChannelPlan,
+    best: Option<usize>,
+    cfg: &EncoderConfig,
+    kernels: &dyn DspKernels,
+    scratch: &mut ChannelScratch,
+    out: &mut ChannelResult,
+) {
+    out.samples.clear();
+    out.samples.extend_from_slice(&plan.samples);
     let Some(i) = best else {
         return;
     };

@@ -127,7 +127,9 @@ fn bench(c: &mut Criterion) {
     let x = &input.channels[0][..BLOCK];
     let xf: Vec<f64> = x.iter().map(|&s| s as f64).collect();
     let mut autoc = [0.0; 13];
-    g.bench_function("autocorrelation-13", |b| b.iter(|| kernels.autocorrelation(black_box(&xf), &mut autoc)));
+    // All rows of the block.
+    let rows = std::slice::from_ref(&(0..BLOCK));
+    g.bench_function("autocorrelation-13", |b| b.iter(|| kernels.autocorrelation(black_box(&xf), rows, &mut autoc)));
     let coefs = [3000, -2500, 1800, -1200, 900, -600, 400, -300, 200, -100, 60, -30];
     let mut res = vec![0i32; BLOCK - 12];
     g.bench_function("lpc-residual-12", |b| b.iter(|| kernels.lpc_residual(black_box(x), &coefs, 11, &mut res)));

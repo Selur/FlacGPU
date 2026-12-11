@@ -1,6 +1,8 @@
 //! Kernel bodies written for auto-vectorization. They are `#[inline(always)]` so each instruction-set wrapper
 //! compiles its own copy; every function returns exactly what `flac_core::ScalarKernels` returns.
 
+use std::ops::Range;
+
 /// Samples processed per block; accumulators of one block stay in registers.
 const BLOCK: usize = 32;
 
@@ -173,48 +175,50 @@ pub fn rice_sums3(folded: &[u32], first: usize, len: usize, ks: &[u32], out: &mu
 /// Largest lag count handled with stack accumulators (LPC order 32 plus lag 0).
 const MAX_LAGS: usize = 33;
 
-/// Autocorrelation vectorized across lags. Each lag still sums its products in increasing sample order,
-/// starting from the same initial value as `Iterator::sum`, so the results are bit-identical to the scalar
-/// reference (Rust never reassociates or contracts floating-point operations).
+/// Autocorrelation vectorized across lags. Each lag still sums its products in increasing sample order over the
+/// same rows, starting from the same initial value as `Iterator::sum`, so the results are bit-identical to the
+/// scalar reference (Rust never reassociates or contracts floating-point operations).
 ///
 /// The lag counts of the presets (LPC order 7, 8, 12, 32 plus lag 0) get a body with the count fixed at compile
 /// time, which the compiler keeps in registers: about 3x faster than the same loop with a run-time count.
 #[inline(always)]
-pub fn autocorrelation(x: &[f64], autoc: &mut [f64]) {
+pub fn autocorrelation(x: &[f64], rows: &[Range<usize>], autoc: &mut [f64]) {
     let lags = autoc.len();
     if lags > MAX_LAGS || x.len() < lags {
         for (lag, out) in autoc.iter_mut().enumerate() {
-            *out = if lag < x.len() { x[lag..].iter().zip(x).map(|(a, b)| a * b).sum() } else { 0.0 };
+            *out = rows.iter().flat_map(|r| r.start.max(lag)..r.end).map(|i| x[i] * x[i - lag]).sum();
         }
         return;
     }
     match lags {
-        8 => autocorrelation_lags::<8>(x, autoc),
-        9 => autocorrelation_lags::<9>(x, autoc),
-        13 => autocorrelation_lags::<13>(x, autoc),
-        33 => autocorrelation_lags::<33>(x, autoc),
-        _ => autocorrelation_any(x, autoc),
+        8 => autocorrelation_lags::<8>(x, rows, autoc),
+        9 => autocorrelation_lags::<9>(x, rows, autoc),
+        13 => autocorrelation_lags::<13>(x, rows, autoc),
+        33 => autocorrelation_lags::<33>(x, rows, autoc),
+        _ => autocorrelation_any(x, rows, autoc),
     }
 }
 
 /// `autocorrelation` for exactly `L` lags (`x.len() >= L`).
 #[inline(always)]
-fn autocorrelation_lags<const L: usize>(x: &[f64], autoc: &mut [f64]) {
+fn autocorrelation_lags<const L: usize>(x: &[f64], rows: &[Range<usize>], autoc: &mut [f64]) {
     let last = L - 1;
     let zero: f64 = std::iter::empty::<f64>().sum();
     // rev[j] accumulates lag `last - j`, so the inner loop reads x forward.
     let mut rev = [zero; L];
-    // Samples before `last` contribute to the lags they reach.
-    for i in 0..last {
-        for lag in 0..=i {
-            rev[last - lag] += x[i] * x[i - lag];
+    for r in rows {
+        // Rows before `last` contribute to the lags they reach.
+        for i in r.start..r.end.min(last) {
+            for lag in 0..=i {
+                rev[last - lag] += x[i] * x[i - lag];
+            }
         }
-    }
-    for i in last..x.len() {
-        let xi = x[i];
-        let window = &x[i - last..=i];
-        for j in 0..L {
-            rev[j] += xi * window[j];
+        for i in r.start.max(last)..r.end {
+            let xi = x[i];
+            let window = &x[i - last..=i];
+            for j in 0..L {
+                rev[j] += xi * window[j];
+            }
         }
     }
     for (lag, out) in autoc.iter_mut().enumerate() {
@@ -224,22 +228,24 @@ fn autocorrelation_lags<const L: usize>(x: &[f64], autoc: &mut [f64]) {
 
 /// `autocorrelation` for any lag count up to `MAX_LAGS` (`x.len() >= autoc.len()`).
 #[inline(always)]
-fn autocorrelation_any(x: &[f64], autoc: &mut [f64]) {
+fn autocorrelation_any(x: &[f64], rows: &[Range<usize>], autoc: &mut [f64]) {
     let lags = autoc.len();
     let last = lags - 1;
     let zero: f64 = std::iter::empty::<f64>().sum();
     let mut rev = [zero; MAX_LAGS];
-    for i in 0..last {
-        for lag in 0..=i {
-            rev[last - lag] += x[i] * x[i - lag];
-        }
-    }
     let rev = &mut rev[..lags];
-    for i in last..x.len() {
-        let xi = x[i];
-        let window = &x[i - last..=i];
-        for j in 0..lags {
-            rev[j] += xi * window[j];
+    for r in rows {
+        for i in r.start..r.end.min(last) {
+            for lag in 0..=i {
+                rev[last - lag] += x[i] * x[i - lag];
+            }
+        }
+        for i in r.start.max(last)..r.end {
+            let xi = x[i];
+            let window = &x[i - last..=i];
+            for j in 0..lags {
+                rev[j] += xi * window[j];
+            }
         }
     }
     for (lag, out) in autoc.iter_mut().enumerate() {

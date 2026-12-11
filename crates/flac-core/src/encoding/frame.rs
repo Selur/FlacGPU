@@ -7,8 +7,8 @@
 use super::config::{EncoderConfig, StereoSearch};
 use super::kernels::DspKernels;
 use super::predictor::{
-    ChannelPlan, ChannelResult, ChannelScratch, WindowSet, analyze_channel, encode_channel, evaluate_channel,
-    finish_channel,
+    ChannelPlan, ChannelResult, ChannelScratch, WindowSet, analyze_channel, code_channel, encode_channel,
+    evaluate_channel, select_channel,
 };
 use super::stereo;
 use crate::bitstream::BitWriter;
@@ -206,12 +206,15 @@ impl FrameEncoder {
     ) {
         debug_assert_eq!(costs.len(), plan.candidate_count());
         self.ensure_results(plan.slots.len());
+        // Sizes first: the stereo choice needs only them, so only the signals that are written get coded.
+        // A frame has at most 8 channels, or 4 stereo signals.
+        let mut chosen = [None; 8];
         let mut pos = 0;
         for &slot in &plan.active {
             let c = &plan.slots[slot];
             let slice = &costs[pos..pos + c.candidates.len()];
             pos += c.candidates.len();
-            finish_channel(c, slice, &self.cfg, self.kernels, &mut self.scratch, &mut self.results[slot]);
+            chosen[slot] = select_channel(c, slice, &mut self.results[slot]);
         }
         let (assignment, order) = match plan.assignment {
             AssignmentPlan::Independent => (ChannelAssignment::Independent, (0..plan.channels).collect()),
@@ -221,6 +224,10 @@ impl FrameEncoder {
             }
             AssignmentPlan::Fixed(mode) => (mode, stereo::sources(mode).to_vec()),
         };
+        for &slot in &order {
+            let c = &plan.slots[slot];
+            code_channel(c, chosen[slot], &self.cfg, self.kernels, &mut self.scratch, &mut self.results[slot]);
+        }
         self.write(plan.block_size, plan.channels, assignment, &order, format, frame_number, out);
     }
 

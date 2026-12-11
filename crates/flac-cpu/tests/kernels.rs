@@ -87,19 +87,37 @@ fn residuals_match_scalar() {
 }
 
 #[test]
+// Single-range row sets are intended: they are the whole signal or one part of it.
+#[allow(clippy::single_range_in_vec_init)]
 fn autocorrelation_is_bit_identical() {
     let mut rng = Rng(7);
     let sets = kernel_sets();
     for len in [0usize, 1, 5, 12, 13, 40, 4096] {
         let x: Vec<f64> = (0..len).map(|i| rng.signed(16) as f64 * (0.5 - 0.5 * (i as f64 * 0.01).cos())).collect();
-        for lags in [1usize, 2, 8, 9, 13, 20, 33, 40] {
-            let mut want = vec![0.0; lags];
-            ScalarKernels.autocorrelation(&x, &mut want);
-            for k in &sets {
-                let mut got = vec![1.0; lags];
-                k.autocorrelation(&x, &mut got);
-                let same = got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
-                assert!(same, "{} autocorrelation len {len} lags {lags}: {got:?} != {want:?}", k.name());
+        // Whole signal, a part, and two parts with a gap (partial and punch-out windows), also gaps shorter than
+        // the lag count.
+        let (q, h) = (len / 4, len / 2);
+        let row_sets: [Vec<std::ops::Range<usize>>; 5] =
+            [vec![0..len], vec![q..len - q], vec![0..q, h..len], vec![0..h.saturating_sub(3), h..len], vec![]];
+        for rows in &row_sets {
+            // Rows outside `rows` must be zero.
+            let mut xz = vec![0.0; len];
+            for r in rows {
+                xz[r.clone()].copy_from_slice(&x[r.clone()]);
+            }
+            for lags in [1usize, 2, 8, 9, 13, 20, 33, 40] {
+                let mut want = vec![0.0; lags];
+                ScalarKernels.autocorrelation(&xz, rows, &mut want);
+                for k in &sets {
+                    let mut got = vec![1.0; lags];
+                    k.autocorrelation(&xz, rows, &mut got);
+                    let same = got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
+                    assert!(
+                        same,
+                        "{} autocorrelation len {len} rows {rows:?} lags {lags}: {got:?} != {want:?}",
+                        k.name()
+                    );
+                }
             }
         }
     }
