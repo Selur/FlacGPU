@@ -862,7 +862,10 @@ impl Pipeline {
                     let t0 = Instant::now();
                     self.analyze_batch(&encoders, &batch, frame_number, gpu_frames, &mut work);
                     let t1 = Instant::now();
-                    self.pool.install(|| work.gather())?;
+                    // Exact copies of candidates are common only with the widest precision search (level 11: about a fifth;
+                    // levels 7..=10: 0-5 %), so only there is it worth hashing them.
+                    let merge_copies = self.cfg.precision_search >= 3;
+                    self.pool.install(|| work.gather(merge_copies))?;
                     timing.phases[0] += t1 - t0;
                     timing.phases[1] += t1.elapsed();
                     work.host_time = t0.elapsed();
@@ -1042,9 +1045,11 @@ impl Pipeline {
                 let nodes = work.node_starts[i]..work.node_starts[i + 1];
                 let mut coded: Vec<Vec<u8>> = Vec::with_capacity(nodes.len());
                 for p in nodes.clone() {
-                    let costs: Vec<Option<u64>> = work.results[work.starts[p]..work.starts[p + 1]]
+                    let costs: Vec<Option<u64>> = work.candidate_jobs
+                        [work.candidate_starts[p]..work.candidate_starts[p + 1]]
                         .iter()
-                        .map(|&r| (r != flac_gpu::NOT_ENCODABLE).then_some(r))
+                        .map(|&j| work.results[j as usize])
+                        .map(|r| (r != flac_gpu::NOT_ENCODABLE).then_some(r))
                         .collect();
                     let mut bytes = Vec::new();
                     enc.finish(&work.plans[p], &costs, frame_format, number_of(work.nodes[p].0), &mut bytes);
@@ -1071,6 +1076,7 @@ impl Pipeline {
         timing.phases[4] += t1.elapsed();
         policy.record_gpu(frames as u64, work.host_time + t0.elapsed(), work.gpu_time);
         timing.jobs += work.jobs.len();
+        timing.candidates += work.candidate_jobs.len();
         timing.batches += 1;
         timing.frames += frames as u64;
         Ok(())
@@ -1131,8 +1137,14 @@ struct GpuWork {
     jobs: flac_gpu::JobList,
     /// `jobs[starts[i]..starts[i + 1]]` belong to frame `i`.
     starts: Vec<usize>,
-    /// Jobs of each frame, built in parallel before they are appended to `jobs`.
-    frame_jobs: Vec<flac_gpu::JobList>,
+    /// The job of every candidate, in `FrameEncoder::finish` order: candidates of a signal that are exact copies
+    /// of an earlier one (same order, shift and coefficients) share its job. Frame `i`'s candidates are
+    /// `candidate_jobs[candidate_starts[i]..candidate_starts[i + 1]]`.
+    candidate_jobs: Vec<u32>,
+    candidate_starts: Vec<usize>,
+    /// Jobs of each frame and the frame-relative job of each of its candidates, built in parallel before they are
+    /// appended to `jobs` and `candidate_jobs`.
+    frame_jobs: Vec<(flac_gpu::JobList, Vec<u32>)>,
     /// First sample of each frame's signals in `samples`.
     offsets: Vec<u32>,
     results: Vec<u64>,
@@ -1148,9 +1160,11 @@ struct GpuWork {
 impl GpuWork {
     /// Flattens the candidates of all plans into `samples`, `jobs` and `starts`, in `FrameEncoder::finish` order.
     /// Call it inside the thread pool: every frame copies its signals and builds its jobs in parallel.
-    fn gather(&mut self) -> Result<()> {
+    fn gather(&mut self, merge_copies: bool) -> Result<()> {
         self.jobs.clear();
         self.starts.clear();
+        self.candidate_jobs.clear();
+        self.candidate_starts.clear();
         self.error = None;
         let plans = &self.plans[..self.plan_count];
         // Sample range of each frame in `samples`.
@@ -1175,18 +1189,30 @@ impl GpuWork {
         self.frame_jobs.resize_with(self.plan_count.max(self.frame_jobs.len()), Default::default);
         let offsets = &self.offsets;
         self.frame_jobs[..self.plan_count].par_iter_mut().zip(regions).enumerate().try_for_each(
-            |(i, (list, region))| {
+            |(i, ((list, candidates), region))| {
                 list.clear();
+                candidates.clear();
                 let mut offset = offsets[i];
                 let mut pos = 0;
+                // Exact copies within a signal give the same result: with `merge_copies` they share one job.
+                let mut seen = std::collections::HashMap::<(usize, u32, [i32; 32]), u32>::new();
                 for signal in signals_with_candidates(&plans[i]) {
                     let len = signal.samples.len();
                     region[pos..pos + len].copy_from_slice(&signal.samples);
                     let peak = flac_gpu::peak(&signal.samples);
+                    seen.clear();
                     for c in &signal.candidates {
                         let (coefs, shift) = c.predictor();
-                        list.push(offset, len as u32, peak, shift, &coefs[..c.kind.order()])
-                            .map_err(|e| Error::Gpu(e.0))?;
+                        let order = c.kind.order();
+                        let job = if merge_copies {
+                            *seen.entry((order, shift, coefs)).or_insert(list.len() as u32)
+                        } else {
+                            list.len() as u32
+                        };
+                        if job as usize == list.len() {
+                            list.push(offset, len as u32, peak, shift, &coefs[..order]).map_err(|e| Error::Gpu(e.0))?;
+                        }
+                        candidates.push(job);
                     }
                     offset += len as u32;
                     pos += len;
@@ -1194,11 +1220,15 @@ impl GpuWork {
                 Ok::<(), Error>(())
             },
         )?;
-        for list in &self.frame_jobs[..self.plan_count] {
+        for (list, candidates) in &self.frame_jobs[..self.plan_count] {
+            let first = self.jobs.len() as u32;
             self.starts.push(self.jobs.len());
+            self.candidate_starts.push(self.candidate_jobs.len());
+            self.candidate_jobs.extend(candidates.iter().map(|&j| first + j));
             self.jobs.append(list).map_err(|e| Error::Gpu(e.0))?;
         }
         self.starts.push(self.jobs.len());
+        self.candidate_starts.push(self.candidate_jobs.len());
         Ok(())
     }
 }
@@ -1215,6 +1245,8 @@ fn signals_with_candidates(plan: &FramePlan) -> impl Iterator<Item = &flac_core:
 struct PhaseTiming {
     phases: [Duration; 5],
     jobs: usize,
+    /// Candidates before exact copies were merged into one job.
+    candidates: usize,
     batches: usize,
     frames: u64,
 }
@@ -1229,7 +1261,13 @@ impl PhaseTiming {
         }
         let parts: Vec<String> =
             Self::NAMES.iter().zip(&self.phases).map(|(n, d)| format!("{n} {:.3} s", d.as_secs_f64())).collect();
-        eprintln!("timing: {} | {} batches, {} candidates", parts.join(", "), self.batches, self.jobs);
+        eprintln!(
+            "timing: {} | {} batches, {} candidates, {} GPU jobs",
+            parts.join(", "),
+            self.batches,
+            self.candidates,
+            self.jobs
+        );
     }
 }
 
