@@ -497,8 +497,6 @@ impl Pipeline {
                     }
                 }
                 frames_done += batch_frames;
-                let step = Instant::now();
-                let frames = batch.samples.div_ceil(self.cfg.block_size) as u64;
                 if policy.use_gpu() {
                     let mut work = spare.pop().expect("a work set is free");
                     let t0 = Instant::now();
@@ -508,38 +506,36 @@ impl Pipeline {
                     work.gather()?;
                     timing.phases[0] += t1 - t0;
                     timing.phases[1] += t1.elapsed();
+                    work.host_time = t0.elapsed();
                     frame_number += work.frames as u64;
                     to_gpu.send(work).map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
                     in_flight += 1;
                     if in_flight == 2 {
                         let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
                         in_flight -= 1;
-                        self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing)?;
+                        self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing, &mut policy)?;
                         progress(writer.samples_written(), total);
                         spare.push(done);
                     }
-                    policy.record_gpu(frames, step.elapsed());
                 } else {
-                    // Earlier GPU batches go first; their completion still counts as GPU time.
-                    let drain = Instant::now();
+                    // Earlier GPU batches go first.
                     while in_flight > 0 {
                         let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
                         in_flight -= 1;
-                        self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing)?;
+                        self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing, &mut policy)?;
                         spare.push(done);
                     }
-                    policy.record_gpu(0, drain.elapsed());
                     let start = Instant::now();
                     frame_number += self.encode_cpu_batch(&encoders, &batch, frame_number, &mut outputs, writer)?;
                     let _ = recycle.send(batch);
                     progress(writer.samples_written(), total);
-                    policy.record_cpu(frames, start.elapsed());
+                    policy.record_cpu(batch_frames, start.elapsed());
                 }
             }
             drop(to_gpu);
             for _ in 0..in_flight {
                 let done = from_gpu.recv().map_err(|_| Error::Gpu("GPU thread stopped".into()))?;
-                self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing)?;
+                self.finish_batch(&encoders, &done, &mut outputs, writer, &mut timing, &mut policy)?;
                 progress(writer.samples_written(), total);
             }
             Ok::<(), Error>(())
@@ -578,7 +574,8 @@ impl Pipeline {
         });
     }
 
-    /// Selects and writes the frames of an evaluated batch (CPU threads, then in order to `writer`).
+    /// Selects and writes the frames of an evaluated batch (CPU threads, then in order to `writer`) and records
+    /// the batch's cost in `policy`.
     #[cfg(feature = "gpu")]
     fn finish_batch<W: Write>(
         &self,
@@ -587,6 +584,7 @@ impl Pipeline {
         outputs: &mut Vec<Vec<u8>>,
         writer: &mut StreamWriter<W>,
         timing: &mut PhaseTiming,
+        policy: &mut Policy,
     ) -> Result<()> {
         if let Some(e) = &work.error {
             return Err(Error::Gpu(e.clone()));
@@ -626,6 +624,9 @@ impl Pipeline {
         timing.phases[2] += work.gpu_time;
         timing.phases[3] += t1 - t0;
         timing.phases[4] += t1.elapsed();
+        // In steady state the GPU evaluates one batch while the CPU threads prepare the next and finish the
+        // previous one, so a batch costs the longer of its CPU-side and its GPU time.
+        policy.record_gpu(frames as u64, (work.host_time + t0.elapsed()).max(work.gpu_time));
         timing.jobs += work.jobs.len();
         timing.batches += 1;
         timing.frames += frames as u64;
@@ -662,6 +663,8 @@ struct GpuWork {
     /// Input channels of the batch, kept only for `--verify`.
     input: Vec<Vec<i32>>,
     error: Option<String>,
+    /// CPU-side time of analysis and gathering.
+    host_time: Duration,
     gpu_time: Duration,
 }
 
@@ -731,10 +734,16 @@ enum GpuSource {
 #[cfg(feature = "gpu")]
 const AUTO_GPU_MIN_SECONDS: f64 = 0.5;
 
-/// Batches between re-measurements of the path currently not in use.
+/// Fewest batches between re-measurements of the path currently not in use.
 #[cfg(feature = "gpu")]
-const PROBE_INTERVAL: u32 = 16;
-/// Consecutive GPU batches per measurement (the first one only fills the pipeline).
+const MIN_PROBE_INTERVAL: f64 = 16.0;
+/// Most batches between re-measurements, so a path that became faster is noticed.
+#[cfg(feature = "gpu")]
+const MAX_PROBE_INTERVAL: f64 = 1024.0;
+/// Share of the run that re-measuring the slower path may cost.
+#[cfg(feature = "gpu")]
+const PROBE_BUDGET: f64 = 0.02;
+/// Consecutive GPU batches per measurement, so the GPU evaluates one while the CPU threads prepare the next.
 #[cfg(feature = "gpu")]
 const GPU_PROBE_BATCHES: u32 = 2;
 /// Weight of older measurements in the running time-per-frame estimates.
@@ -816,12 +825,22 @@ impl Policy {
         } else if self.cpu.1 == 0.0 {
             false
         } else {
-            let gpu_faster = self.gpu_rate.0 / self.gpu_rate.1.max(1.0) < self.cpu.0 / self.cpu.1;
+            let cpu = self.cpu.0 / self.cpu.1;
+            let gpu = if self.gpu_rate.1 > 0.0 { self.gpu_rate.0 / self.gpu_rate.1 } else { 0.0 };
+            let gpu_faster = gpu < cpu;
+            // A re-measurement costs (slow / fast - 1) batches of the fast path per measured batch; space them
+            // so that this stays within the budget.
+            let (slow, fast, batches) = if gpu_faster { (cpu, gpu, 1.0) } else { (gpu, cpu, GPU_PROBE_BATCHES as f64) };
+            let interval = if fast > 0.0 {
+                (batches * (slow / fast - 1.0) / PROBE_BUDGET).clamp(MIN_PROBE_INTERVAL, MAX_PROBE_INTERVAL)
+            } else {
+                MIN_PROBE_INTERVAL
+            };
             self.since_probe += 1;
-            if self.since_probe >= PROBE_INTERVAL {
+            if self.since_probe as f64 >= interval {
                 self.since_probe = 0;
                 if gpu_faster {
-                    !gpu_faster
+                    false
                 } else {
                     self.probing_gpu = GPU_PROBE_BATCHES - 1;
                     true
@@ -843,12 +862,8 @@ impl Policy {
     }
 
     fn record_gpu(&mut self, frames: u64, time: Duration) {
-        if frames == 0 {
-            self.gpu_rate.0 += time.as_secs_f64();
-        } else {
-            self.gpu_batches += 1;
-            self.gpu_rate = (self.gpu_rate.0 * DECAY + time.as_secs_f64(), self.gpu_rate.1 * DECAY + frames as f64);
-        }
+        self.gpu_batches += 1;
+        self.gpu_rate = (self.gpu_rate.0 * DECAY + time.as_secs_f64(), self.gpu_rate.1 * DECAY + frames as f64);
     }
 
     fn report(&self) {
@@ -864,5 +879,45 @@ impl Policy {
             per(self.gpu_rate),
             self.gpu_name.as_deref().unwrap_or("unavailable")
         );
+    }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod tests {
+    use super::*;
+
+    /// Runs `batches` decisions with fixed costs per frame (ms) and returns how many batches went to the GPU.
+    fn simulate(cpu_ms: f64, gpu_ms: f64, batches: u32) -> u32 {
+        const FRAMES: u64 = 160;
+        let cost = |ms: f64| Duration::from_secs_f64(ms * 1e-3 * FRAMES as f64);
+        let mut policy = Policy::new(true);
+        policy.record_cpu(FRAMES, cost(cpu_ms));
+        policy.gpu_ready(Some("test".into()));
+        let mut gpu = 0;
+        for _ in 0..batches {
+            if policy.use_gpu() {
+                gpu += 1;
+                policy.record_gpu(FRAMES, cost(gpu_ms));
+            } else {
+                policy.record_cpu(FRAMES, cost(cpu_ms));
+            }
+        }
+        gpu
+    }
+
+    #[test]
+    fn slightly_faster_gpu_is_used() {
+        assert!(simulate(0.28, 0.22, 1000) >= 930);
+    }
+
+    #[test]
+    fn much_faster_gpu_rarely_rechecks_the_cpu() {
+        assert!(simulate(0.37, 0.06, 1000) >= 995);
+    }
+
+    #[test]
+    fn slower_gpu_is_only_checked() {
+        let gpu = simulate(0.28, 0.5, 1000);
+        assert!((2..=40).contains(&gpu), "{gpu} GPU batches");
     }
 }
