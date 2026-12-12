@@ -25,7 +25,10 @@ slightly smaller files; plain `-8` keeps its wider search and its output.
 (above level 3 a quick level-0 pass picks the split, and only the chosen frames get the full search). It helps most on
 multichannel film sound and adds noticeable encoding work, most of all at lower levels. On steady material it can
 even come out slightly larger, because variable-blocking frame headers carry the sample number instead of the
-shorter frame number.
+shorter frame number. With `--lax` it starts from blocks four times as long (16384 samples at 44.1/48 kHz) and cuts
+them down to 512 where that is smaller: long blocks suit steady material such as solo piano, the cuts keep busy
+passages small. On the test files this made `-9 --lax` about 0.5 % smaller again, at roughly twice the time. Blocks
+above 4608 samples are outside the streamable subset at up to 48 kHz, which some hardware players do not accept.
 
 ## Usage
 

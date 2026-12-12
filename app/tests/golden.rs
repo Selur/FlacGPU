@@ -34,7 +34,7 @@ struct Case {
 }
 
 /// Encoder settings checked for every case.
-const SETTINGS: [&[&str]; 9] = [
+const SETTINGS: [&[&str]; 10] = [
     &["-0"],
     &["-3"],
     &["-5"],
@@ -44,6 +44,7 @@ const SETTINGS: [&[&str]; 9] = [
     &["-5", "-b", "1152"],
     &["-5", "--variable-blocksize"],
     &["-8", "--variable-blocksize"],
+    &["-9", "--variable-blocksize", "--lax"],
 ];
 
 /// Real recordings in `app/tests/data`: case name and file.

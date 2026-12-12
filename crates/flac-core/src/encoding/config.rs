@@ -68,6 +68,8 @@ pub fn split_scout_level(level: u8) -> Option<u8> {
 }
 /// Smallest block a variable-blocking split may produce.
 pub const MIN_SPLIT_BLOCK: usize = 64;
+/// Most times a variable-blocking block may be halved (16384 down to 512).
+pub const MAX_SPLIT_DEPTH: u32 = 5;
 /// LPC orders per window evaluated with `make_fast`.
 const FAST_ORDERS: u8 = 2;
 /// Highest partition order with `make_fast`.
@@ -193,7 +195,7 @@ impl EncoderConfig {
             return Err(Error::Unsupported("invalid partition order range".into()));
         }
         if self.variable_blocks > 0
-            && (self.variable_blocks > 4
+            && (self.variable_blocks > MAX_SPLIT_DEPTH
                 || self.block_size % (1 << self.variable_blocks) != 0
                 || self.block_size >> self.variable_blocks < MIN_SPLIT_BLOCK)
         {

@@ -184,7 +184,8 @@ fn roundtrip_all_levels() {
         sizes.push(run_case(&case, 8, &["--fast"]));
         sizes.push(run_case(&case, 8, &["--variable-blocksize"]));
         sizes.push(run_case(&case, 11, &["--lax", "--fast"]));
-        eprintln!("{:>14}: sizes L0/3/5/8/11, L8/11 fast, L8 variable = {sizes:?}", case.name);
+        sizes.push(run_case(&case, 9, &["--variable-blocksize", "--lax"]));
+        eprintln!("{:>14}: sizes L0/3/5/8/11, L8/11 fast, L8 variable, L9 lax variable = {sizes:?}", case.name);
     }
 }
 
@@ -216,6 +217,7 @@ fn roundtrip_gpu() {
             run_case(&case, 11, &["--lax", "--backend", backend]);
             run_case(&case, 8, &["--fast", "--backend", backend]);
             run_case(&case, 8, &["--variable-blocksize", "--backend", backend]);
+            run_case(&case, 9, &["--variable-blocksize", "--lax", "--backend", backend]);
         }
     }
 }
@@ -453,7 +455,11 @@ fn reference_decoder_seeks_correctly() {
         }
     }
     write_wav(&wav, 44_100, channels as u32, 16, 16, &samples);
-    for (name, extra) in [("fixed", &[][..] as &[&str]), ("variable", &["--variable-blocksize"][..])] {
+    for (name, extra) in [
+        ("fixed", &[][..] as &[&str]),
+        ("variable", &["--variable-blocksize"][..]),
+        ("variable-lax", &["--variable-blocksize", "--lax"][..]),
+    ] {
         let flac = dir.join(format!("seek-{name}.flac"));
         let status = Command::new(env!("CARGO_BIN_EXE_flacgpu"))
             .arg(&wav)
@@ -467,7 +473,7 @@ fn reference_decoder_seeks_correctly() {
         // STREAMINFO (payload from byte 8): minimum and maximum block size; variable output must really vary.
         let data = std::fs::read(&flac).unwrap();
         let (min_block, max_block) = (u16::from_be_bytes([data[8], data[9]]), u16::from_be_bytes([data[10], data[11]]));
-        if name == "variable" {
+        if name.starts_with("variable") {
             assert!(min_block < max_block, "no split was made: block sizes {min_block}..{max_block}");
         }
         for start in [0usize, 1, 511, 512, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 4097, 9000, 70_001, frames - 300] {

@@ -8,6 +8,7 @@ dense48 -5 -b 1152 8486daab033b031eecc274f93cfc14de
 dense48 -8 80f776261982879af364ca65861aca50
 dense48 -8 --fast 667c325a7101a1d6296fcc98f6670848
 dense48 -8 --variable-blocksize cabbc584fddea835877a68f099816ba9
+dense48 -9 --variable-blocksize --lax 96585278d257e7879acb6cbe32344463
 dense48 input 3e2822bf1665de40a8b2abae0e37805e
 fullscale -0 3e414afc6da30d4fd5549600da2ec98a
 fullscale -11 --lax 1db7fc7d48f0f737c5c09b7d5287bb11
@@ -18,6 +19,7 @@ fullscale -5 -b 1152 4e734d2e2a5a6a719456847eb743cf25
 fullscale -8 1db7fc7d48f0f737c5c09b7d5287bb11
 fullscale -8 --fast 7b1c4d749283bd24271008712d8892ba
 fullscale -8 --variable-blocksize 7979021236218041172f45ed215ca3bf
+fullscale -9 --variable-blocksize --lax bb82f7d3bc5f49973f602615e3dccfef
 fullscale input 1407c71ad6ad1c82e5b489398b829015
 hires96 -0 dc44b802a2a962dc43a74e2f0020efbc
 hires96 -11 --lax ba808fe7f7f3c88ff76b4f78f45e8049
@@ -28,6 +30,7 @@ hires96 -5 -b 1152 26537a56140a522b1bdd4f9e95156d72
 hires96 -8 606b96214f8ae9cd49008ac39ad2ee3b
 hires96 -8 --fast 31b509b238f0eb8f3d901c29c7f8df14
 hires96 -8 --variable-blocksize 4a010e416867c02441f9f639ddb85f3d
+hires96 -9 --variable-blocksize --lax 4007c9fdcb662df0aea77db2205b3f29
 hires96 input 56879ede7b52c82e690b5fdd6cb4e86f
 mono8 -0 260b5947fa493e70867aa144194f02ee
 mono8 -11 --lax 9075122c06572ea7d412bf58540af710
@@ -38,6 +41,7 @@ mono8 -5 -b 1152 5779aafc0725fa117a097037a370c57a
 mono8 -8 81b34287fcf8cf7d369b1edf9a8009b4
 mono8 -8 --fast e8303e7457d22727360caf533125cac9
 mono8 -8 --variable-blocksize 4acacf1f8445253d823ce6872e305a85
+mono8 -9 --variable-blocksize --lax 43f522f48d928596b61165bd660ffe12
 mono8 input 1e69587a49e20360591f0e29bdc7d2de
 music44 -0 8434655a7c7ac2099a00a2a9d2d05b24
 music44 -11 --lax 7969b8dd69e7f7c700ba93216daa3c62
@@ -48,6 +52,7 @@ music44 -5 -b 1152 e62bae2736aff85cad2222637d76fa25
 music44 -8 f8233ba94ab482a7c9370b6d8e8d1269
 music44 -8 --fast 2055b779e03482e4160b700e10679039
 music44 -8 --variable-blocksize 5f6a379befa9354b24c279c038f48315
+music44 -9 --variable-blocksize --lax 5c6438471a6914d693c47d4125ec3f9a
 music44 input 48841b0f60ef3a4f7965acbe0aa4ebf5
 odd3ch20 -0 5b3253c969cc0bd3249e6e0e2238f877
 odd3ch20 -11 --lax 8091bd61a174bd517406593f3d776db1
@@ -58,6 +63,7 @@ odd3ch20 -5 -b 1152 c259783c5bdeed26940e2b1813cd5279
 odd3ch20 -8 7e84f75eab243096ba51179e41a978bd
 odd3ch20 -8 --fast 00422c0efc8d68c60fb2d1913753ac13
 odd3ch20 -8 --variable-blocksize 08f0f34c6fd0a495ca6ae0162e992e73
+odd3ch20 -9 --variable-blocksize --lax e57e074e4454a4943e7d97ec216fd5c9
 odd3ch20 input 4f3d65b71994681779b18b3b0c3c2747
 piano48 -0 1267cc1d98ab3317dc9e8412ca43abe6
 piano48 -11 --lax f632a287b1bf46844859488c71218fa1
@@ -68,6 +74,7 @@ piano48 -5 -b 1152 22623a9e765efdd492a7dee447162384
 piano48 -8 b4a991938773f34eeab2ec778a8d9024
 piano48 -8 --fast f02a1ea92f9e8c2a7f83787608be401f
 piano48 -8 --variable-blocksize 93fac9e5bf8885eae6d3baf1642ac958
+piano48 -9 --variable-blocksize --lax f2069ba0749cc33a98e9c1a9d6b01db7
 piano48 input 6574b33147cda01147e7d896d4a54b98
 silence44 -0 3b7ff1eeb7960f3a6c7cc97909812bcb
 silence44 -11 --lax c5aee1e649c7f266abcd58d685b4ac63
@@ -78,6 +85,7 @@ silence44 -5 -b 1152 b10b2a3e04422b5f087fb3562f4adb10
 silence44 -8 c5aee1e649c7f266abcd58d685b4ac63
 silence44 -8 --fast 9b4421d635ba060ca8714f0952d86a3c
 silence44 -8 --variable-blocksize b440548de83c4bb23cb09d2c4893f66c
+silence44 -9 --variable-blocksize --lax fc65491b2c09b66fc3ea63dbe1882096
 silence44 input 94e89929514e9bf189cf2a64d71af432
 speech16k -0 d74b6dcf4bd6740f9ac07ad47396fe6c
 speech16k -11 --lax e9de9b84e50907f5e8b6f7303eb8e4eb
@@ -88,6 +96,7 @@ speech16k -5 -b 1152 7fe5ff211f306a919e9a4f731b08cc2a
 speech16k -8 11f9e2a0073d7c3ef90b905086f59260
 speech16k -8 --fast 4bdf5afb35fec56a4216d592bebffff3
 speech16k -8 --variable-blocksize 9561b5902bead9e5d61bae750fce5145
+speech16k -9 --variable-blocksize --lax ba984e7e2a2ec4431bf123864d1681aa
 speech16k input c0628a5626f8b28d5798f2fb8e6c6923
 surround51 -0 d80586ef992d9a324d978694cec881b4
 surround51 -11 --lax 49875a10049d73fa74fad37bb2a31451
@@ -98,6 +107,7 @@ surround51 -5 -b 1152 dc2f81e02f7916efe986d28c589e02ef
 surround51 -8 c20f4c1871beb968f0c53a00d1ce43a8
 surround51 -8 --fast cd312d6e9f426182d68981bbeb023dfd
 surround51 -8 --variable-blocksize a773eca4161ecd114749971d39a6738d
+surround51 -9 --variable-blocksize --lax 454eb8171452fba9370ad09196574508
 surround51 input bed34544272efb404cc03fdff972d875
 wasted24 -0 264b667e853e551e42a30755d3acb9db
 wasted24 -11 --lax d7c3d63b42a4ccd9bee2455202dd97ae
@@ -108,6 +118,7 @@ wasted24 -5 -b 1152 b9829d85c8bddb58d0abb8d6ec94fddf
 wasted24 -8 e22a6cb3500cd9c56c5997879029e79a
 wasted24 -8 --fast fbd1f78644438c41ca8001c484c87413
 wasted24 -8 --variable-blocksize 7713dfa378d645f225522b82afdce517
+wasted24 -9 --variable-blocksize --lax 6114c20947d95161696a6e6abfa021d1
 wasted24 input 3b2d6fcadacafae6849388e4f3eac67b
 woodmetal -0 77bc0e3d6cd9883d03e95200a19bd924
 woodmetal -11 --lax bb6f78070301ec4ff3c15d9ed72b05d7
@@ -118,4 +129,5 @@ woodmetal -5 -b 1152 5d7d2ef2926f31d7ac02eda605fead21
 woodmetal -8 e8e3c78e2763474ae6b333d0a014911b
 woodmetal -8 --fast 6dac8bf46e7d6ed944bdacc080282673
 woodmetal -8 --variable-blocksize ae4ad3d6baee874b9f90dc1e1132382a
+woodmetal -9 --variable-blocksize --lax 3f15f1fe63295d472d35d1945758a245
 woodmetal input 1e848f386b04fae918c9fcc8632b2949

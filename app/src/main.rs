@@ -69,7 +69,8 @@ struct Cli {
     #[arg(long)]
     fast: bool,
 
-    /// Variable block size: each block may be coded as halves or quarters where that is smaller (about 3x the work).
+    /// Variable block size: each block may be coded as halves or quarters where that is smaller (about 1.5x the
+    /// work); with --lax from blocks of 4x the default size (16384 at 44.1/48 kHz) down to 512.
     #[arg(long)]
     variable_blocksize: bool,
 
@@ -200,7 +201,7 @@ fn options(cli: &Cli) -> EncodeOptions {
         padding: cli.padding,
         md5: !cli.no_md5,
         fast: cli.fast,
-        variable_blocks: if cli.variable_blocksize { 2 } else { 0 },
+        variable_blocksize: cli.variable_blocksize,
         verify: cli.verify,
         seek_table: !cli.no_seektable,
         fsync: !cli.no_fsync,
