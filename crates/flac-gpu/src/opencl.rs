@@ -25,8 +25,9 @@ fn source(work_group: usize) -> String {
     format!("#define WG {work_group}\n{}", ENTRY.replace("#include_body", crate::EVALUATE_BODY))
 }
 
-/// Upper bound for the per-launch scratch buffer (folded residuals of the work-groups in flight).
-const SCRATCH_BUDGET: u64 = 256 << 20;
+/// Upper bound for the per-launch scratch buffer (folded residuals of the work-groups in flight). A larger buffer
+/// only raises the memory the driver commits on the host; launches of this size keep the device busy.
+const SCRATCH_BUDGET: u64 = 64 << 20;
 
 /// In-order command queue with profiling (kernel times for the scheduler). OpenCL 1.2 platforms (Apple) lack the
 /// 2.0 queue function; they get the 1.2 one.
